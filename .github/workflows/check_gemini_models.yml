@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       models:
-        description: "Моделі через кому (порожньо = усі flash/lite/gemma зі списку Google API)"
+        description: "Моделі через кому (порожньо = flash/lite/gemma/gemini-4 зі списку Google API, крім моделей бота)"
         required: false
         default: ""
       attempts:

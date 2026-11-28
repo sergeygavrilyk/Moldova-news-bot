@@ -32,6 +32,7 @@ Workflow має тригер лише `workflow_dispatch`, тому cron-job.org
 | Заголовки | `Authorization: Bearer <GitHub PAT>`<br>`Accept: application/vnd.github+json`<br>`X-GitHub-Api-Version: 2022-11-28` |
 | Тіло | `{"ref":"main"}` |
 | Розклад (з 30.10.2026) | `0 9-18,21 * * *` — щогодини з 9:00 до 18:00 і о 21:00 (11 запусків/добу) |
+| ⚠️ Той самий розклад у коді | `RUN_HOURS_LOCAL` у `main.py` (R-24, «розподіл на день» квоти `3.6-flash`). **Змінили розклад у cron-job.org — оновіть і цей список** (окремий PR) |
 | Очікувана відповідь | **204 No Content** |
 
 **GitHub PAT**: fine-grained token лише на цей репозиторій з правом **Actions: Read and write**. У токена є **термін дії** — запишіть дату закінчення в календар. Коли токен прострочиться, GitHub відповідатиме `401`, а cron-job.org після серії невдач може **автоматично вимкнути задачу**.
@@ -105,6 +106,10 @@ GROUP BY 1 ORDER BY 2 DESC;
 У звіті адміну після кожного запуску — рядок `🧾 Спроби: 3.5-flash-lite ✅ | 3.6-flash 503×2 | 3.6-flash ✅`.
 
 ```sql
+-- R-24: скільки запитів до моделі вже було за поточну добу Google (так само рахує бот; має збігатися з AI Studio → Rate limits)
+SELECT model, COUNT(*) FROM model_calls
+WHERE created_at >= ((date_trunc('day', now() AT TIME ZONE 'America/Los_Angeles')) AT TIME ZONE 'America/Los_Angeles') AT TIME ZONE 'UTC'
+GROUP BY 1 ORDER BY 2 DESC;
 -- З 28.11.2026 (R-23): яка модель фільтрувала / перекладала кожну новину
 SELECT translate_model, status, COUNT(*) FROM articles
 WHERE created_at > NOW() - INTERVAL '7 days' AND translate_model IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2;
@@ -151,7 +156,7 @@ UPDATE articles SET status = 'pending' WHERE guid = '<guid>';
 
 ### 5.5 Змінити модель Gemini
 Без правки коду:
-1. `python check_models.py` показує лише, які моделі **існують** для ключа, а не чи вони працюють і мають безкоштовну квоту. Реальна перевірка — workflow **«Check Gemini models»** (з 28.11.2026 у `main`, лише ручний запуск після «так» власника — R-19): Actions → Check Gemini models → Run workflow. Порожнє поле «Моделі» = усі flash/lite/gemma-моделі зі списку Google API; по 3 запити на модель з паузою 20 с (переклад реального румунського заголовка), результат — вкладка Summary запуску.
+1. `python check_models.py` показує лише, які моделі **існують** для ключа, а не чи вони працюють і мають безкоштовну квоту. Реальна перевірка — workflow **«Check Gemini models»** (з 28.11.2026 у `main`, лише ручний запуск після «так» власника — R-19): Actions → Check Gemini models → Run workflow. Порожнє поле «Моделі» = flash/lite/gemma/gemini-4-моделі зі списку Google API, **крім моделей бота** (кожен запит з'їдає їхні 20 запитів на добу — R-24); по 3 запити на модель з паузою 20 с (переклад реального румунського заголовка), результат — вкладка Summary запуску.
 2. GitHub → **Settings → Secrets and variables → Actions → Variables** → `GEMINI_FILTER_MODELS` або `GEMINI_TRANSLATE_MODELS` — назви через кому, в порядку пріоритету. Видалити змінну = повернути значення за замовчуванням з `main.py`.
 3. Наступний звіт адміну покаже в рядку `🤖 Моделі`, яка модель відповіла.
 

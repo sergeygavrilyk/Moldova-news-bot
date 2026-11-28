@@ -1,4 +1,5 @@
 import datetime
+from zoneinfo import ZoneInfo
 import feedparser
 import logging
 import requests
@@ -109,6 +110,20 @@ TRANSLATE_MODELS = parse_models('GEMINI_TRANSLATE_MODELS', DEFAULT_TRANSLATE_MOD
 # 503 «high demand» — короткі хвилі перевантаження, тож повтор через паузу має більше шансів.
 FILTER_CYCLE_PAUSES = (30,)
 TRANSLATE_CYCLE_PAUSES = (30, 60)
+
+# Денний бюджет основної моделі перекладу (R-24, 28.11.2026, рішення власника). Безкоштовний тариф: у кожної
+# flash-моделі 20 запитів на добу Google (скидається опівночі за тихоокеанським часом = 09:00 Europe/Warsaw),
+# і відмови 503/504 теж рахуються (AI Studio 28.11 = model_calls: 3.6-flash 14, 3.8-flash 7). Тому:
+# - коли за добу Google у TRANSLATE_MODELS[0] (3.6-flash) уже TRANSLATE_DAILY_BUDGET спроб (2 — запас на тестові
+#   запуски й перевірки, яких немає в model_calls) або вона відповіла 429 — переклад іде на
+#   TRANSLATE_BUDGET_FALLBACK_MODELS: 3.8-flash (свої 20 на добу), потім 3.5-flash-lite (500 на добу);
+# - «розподіл на день»: у частині перекладу до 3 спроб основної моделі, але так, щоб на кожен наступний запуск
+#   цього дня лишилось хоча б по 1 спробі (години запусків — RUN_HOURS_LOCAL, як у cron-job.org).
+TRANSLATE_DAILY_BUDGET = 18
+TRANSLATE_BUDGET_FALLBACK_MODELS = ["gemini-3.8-flash", TRANSLATE_FALLBACK_MODEL]
+# Розклад cron-job.org «0 9-18,21 * * *» за часом власника. Змінили розклад — оновіть цей список (RUNBOOK §3).
+RUN_HOURS_LOCAL = (9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21)
+RUN_SCHEDULE_TZ = "Europe/Warsaw"
 # D-23: таймаут одного запиту фільтра. Основна модель фільтра часто «висить» ~180 с і віддає 504;
 # вдалі відповіді — у 10 з 11 випадків до 80 с (дані model_calls 30.10–03.11). Переклад — 180 с (клієнт).
 FILTER_TIMEOUT_MS = 90_000
@@ -409,6 +424,13 @@ def build_analytics_message(stats, tokens):
     if stats.get('send_deferred'):
         lines.append(f"⏱ Ліміт часу запуску: {stats['send_deferred']} перекладених новин не надіслано, лишились у черзі")
     lines += ["", f"🤖 <b>Моделі:</b> {esc(models_str)}"]
+    if stats.get('translate_budget'):
+        tb = stats['translate_budget']
+        lines.append(f"💰 Бюджет {esc(tb['model'].replace('gemini-', ''))} на добу Google: {tb['used']} з {tb['budget']}")
+    if stats.get('translate_fallback'):
+        why = "бюджет за добу вичерпано" if stats['translate_fallback'] == 'budget' else "ліміт Google (429)"
+        chain = " → ".join(m.replace('gemini-', '') for m in TRANSLATE_BUDGET_FALLBACK_MODELS)
+        lines.append(f"↪️ Переклад на резерві ({esc(chain)}): {why}")
     if EXHAUSTED_MODELS:
         lines.append(f"⛽ Квоту вичерпано: {esc(', '.join(sorted(EXHAUSTED_MODELS)))}")
     if MODEL_CALLS:
@@ -641,7 +663,7 @@ def call_gemini_json(client, prompt):
 
     return run_cascade_cycles("filter", FILTER_MODELS, call, FILTER_CYCLE_PAUSES)
 
-def generate_news_texts(client, prompt, expected_count, models=None):
+def generate_news_texts(client, prompt, expected_count, models=None, pauses=None):
     # Переклад: flash-моделі, lite — лише останній резерв (TRANSLATE_MODELS)
     def call(model):
         response = client.models.generate_content(
@@ -680,7 +702,8 @@ def generate_news_texts(client, prompt, expected_count, models=None):
 
         return response, texts
 
-    return run_cascade_cycles("translate", models or TRANSLATE_MODELS, call, TRANSLATE_CYCLE_PAUSES)
+    return run_cascade_cycles("translate", models or TRANSLATE_MODELS, call,
+                              TRANSLATE_CYCLE_PAUSES if pauses is None else pauses)
 
 # ================= TELEGRAM HTML (D-12, D-19) =================
 # Теги, які розуміє Telegram parse_mode=HTML
@@ -1172,6 +1195,51 @@ def choose_translate_models(failed_streak):
         models.append(TRANSLATE_FALLBACK_MODEL)
     return models
 
+GOOGLE_DAY_START_SQL = ("((date_trunc('day', now() AT TIME ZONE 'America/Los_Angeles')) "
+                        "AT TIME ZONE 'America/Los_Angeles') AT TIME ZONE 'UTC'")
+
+def model_calls_today(cursor, model):
+    """Скільки запитів до моделі вже було за поточну добу Google (з півночі за тихоокеанським часом).
+    Помилка БД -> 0 (бот працює далі; від перевищення захищає перемикання на 429)."""
+    try:
+        cursor.execute(f"SELECT count(*) FROM model_calls WHERE model = %s AND created_at >= {GOOGLE_DAY_START_SQL}", (model,))
+        row = cursor.fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    except Exception as db_err:
+        logging.error(f"Помилка підрахунку запитів моделі {model} за добу: {db_err}")
+        conn_rollback(cursor)
+        return 0
+
+def runs_left_today(now=None):
+    """Скільки запусків за розкладом RUN_HOURS_LOCAL лишилось сьогодні після поточного."""
+    now = now or datetime.datetime.now(ZoneInfo(RUN_SCHEDULE_TZ))
+    return sum(1 for h in RUN_HOURS_LOCAL if h > now.hour)
+
+def primary_attempts_allowed(used_today, runs_after, budget=None, max_attempts=None):
+    """«Розподіл на день»: до max_attempts спроб, але щоб на кожен наступний запуск лишилось хоча б по 1;
+    0 — бюджет вичерпано."""
+    budget = TRANSLATE_DAILY_BUDGET if budget is None else budget
+    max_attempts = len(TRANSLATE_CYCLE_PAUSES) + 1 if max_attempts is None else max_attempts
+    remaining = budget - used_today
+    if remaining <= 0:
+        return 0
+    return max(1, min(max_attempts, remaining - runs_after))
+
+def plan_translation(models, used_today, runs_after):
+    """Каскад і паузи для однієї частини перекладу: (models, pauses, mode).
+    mode: 'primary' — основна модель (спроб за «розподілом на день»); 'budget' / 'quota' — резерв
+    TRANSLATE_BUDGET_FALLBACK_MODELS, бо бюджет за добу вичерпано або основна модель відповіла 429."""
+    if models[0] in EXHAUSTED_MODELS:
+        return list(TRANSLATE_BUDGET_FALLBACK_MODELS), TRANSLATE_CYCLE_PAUSES, 'quota'
+    allowed = primary_attempts_allowed(used_today, runs_after)
+    if allowed == 0:
+        return list(TRANSLATE_BUDGET_FALLBACK_MODELS), TRANSLATE_CYCLE_PAUSES, 'budget'
+    return list(models), TRANSLATE_CYCLE_PAUSES[:allowed - 1], 'primary'
+
+def run_model_calls_count(model):
+    """Запити до моделі в поточному запуску (у model_calls вони потрапляють лише наприкінці запуску)."""
+    return sum(1 for c in MODEL_CALLS if c['model'] == model)
+
 def conn_rollback(cursor):
     """Після помилки запиту транзакцію треба скинути, інакше наступні запити не виконаються."""
     conn = getattr(cursor, 'connection', None)
@@ -1434,6 +1502,11 @@ def process_backlog(stats):
         except Exception as db_err:
             logging.error(f"Помилка повернення статусу в БД: {db_err}")
 
+    # R-24: денний бюджет основної моделі перекладу і «розподіл на день»
+    budget_model = translate_models[0]
+    budget_used_db = model_calls_today(cursor, budget_model)
+    runs_after = runs_left_today()
+
     # Переклад частинами по TRANSLATE_CHUNK_SIZE: якщо частина не перекладена — вона й решта партії лишаються в черзі
     time_is_up = False
     for start in range(0, len(batch), TRANSLATE_CHUNK_SIZE):
@@ -1447,7 +1520,22 @@ def process_backlog(stats):
 
         time.sleep(15)
         try:
-            response, generated_texts = generate_news_texts(client, build_translate_prompt(chunk), len(chunk), translate_models)
+            prompt = build_translate_prompt(chunk)
+            used_today = budget_used_db + run_model_calls_count(budget_model)
+            chunk_models, chunk_pauses, mode = plan_translation(translate_models, used_today, runs_after)
+            logging.info(f"💰 {budget_model}: за добу Google {used_today} з {TRANSLATE_DAILY_BUDGET}, запусків сьогодні ще {runs_after} "
+                         f"→ каскад {', '.join(chunk_models)}, спроб {len(chunk_pauses) + 1}")
+            try:
+                response, generated_texts = generate_news_texts(client, prompt, len(chunk), chunk_models, chunk_pauses)
+            except GeminiQuotaExhausted:
+                if mode != 'primary':
+                    raise
+                # Основна модель відповіла 429 — одразу резерв (R-24)
+                chunk_models, chunk_pauses, mode = plan_translation(translate_models, used_today, runs_after)
+                logging.warning(f"⛽ {budget_model}: 429 — переклад на резерві {', '.join(chunk_models)}")
+                response, generated_texts = generate_news_texts(client, prompt, len(chunk), chunk_models, chunk_pauses)
+            if mode != 'primary':
+                stats["translate_fallback"] = mode
             if getattr(response, 'usage_metadata', None): stats["tokens_used"] += response.usage_metadata.total_token_count
         except Exception as e:
             logging.error(f"❌ Помилка Gemini під час перекладу: {e}")
@@ -1523,6 +1611,8 @@ def process_backlog(stats):
         if time_is_up:
             break
 
+    stats["translate_budget"] = {"model": budget_model, "budget": TRANSLATE_DAILY_BUDGET,
+                                 "used": budget_used_db + run_model_calls_count(budget_model)}
     cursor.close()
     conn.close()
 

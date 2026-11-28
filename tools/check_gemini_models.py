@@ -1,7 +1,9 @@
 """Перевірка, які моделі Gemini реально відповідають для ключа GEMINI_API_KEY (T-16, R-23).
 
 Список моделей: якщо MODELS_TO_CHECK порожній — береться з Google API (ListModels): моделі з generateContent,
-у назві яких є flash, lite або gemma (без image/tts/audio/live/embedding тощо). Інакше — заданий список.
+у назві яких є flash, lite, gemma або gemini-4 (без image/tts/audio/live/embedding тощо), КРІМ моделей, які вже
+використовує бот (BOT_MODELS): їхня статистика є в model_calls, а кожен запит з'їдає їхні 20 запитів на добу (R-24).
+Інакше — заданий список (тоді перевіряються й моделі бота).
 Кожній моделі — ATTEMPTS коротких запитів (переклад заголовка, ≈50 токенів) з паузою PAUSE_SECONDS між ними.
 Це витрачає ATTEMPTS запитів з денної квоти кожної моделі. Нічого не публікує і не пише в БД.
 
@@ -25,8 +27,11 @@ PAUSE_SECONDS = float(os.getenv("PAUSE_SECONDS") or 20)
 TIMEOUT_SECONDS = 60
 BASE = "https://generativelanguage.googleapis.com/v1beta"
 
-INCLUDE = ("flash", "lite", "gemma")
+INCLUDE = ("flash", "lite", "gemma", "gemini-4")
 EXCLUDE = ("image", "tts", "audio", "live", "embed", "robotics", "computer-use", "aqa")
+# Моделі бота (main.py) і колишня модель фільтра — не перевіряти за замовчуванням
+BOT_MODELS = {"gemini-3.6-flash", "gemini-3.8-flash", "gemini-3-flash-preview",
+              "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"}
 
 # Реальний заголовок Radio Moldova 28.11.2026 — видно і доступність, і чи модель перекладає заголовок
 PROMPT = ("Переклади українською мовою цей заголовок новини. Відповідай лише перекладом, без пояснень: "
@@ -51,7 +56,8 @@ def list_models():
             name = m.get("name", "").removeprefix("models/")
             low = name.lower()
             if ("generateContent" in m.get("supportedGenerationMethods", [])
-                    and any(k in low for k in INCLUDE) and not any(k in low for k in EXCLUDE)):
+                    and any(k in low for k in INCLUDE) and not any(k in low for k in EXCLUDE)
+                    and name not in BOT_MODELS):
                 names.append(name)
         token = data.get("nextPageToken")
         if not token:

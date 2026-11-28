@@ -159,8 +159,9 @@ def test_untranslated_title_reason(text, original, expected):
 # ---------- 4–5. process_backlog: неперекладена новина в чергу, моделі в articles ----------
 
 class FakeCursor:
-    def __init__(self, backlog_rows):
+    def __init__(self, backlog_rows, used_today=0):
         self.backlog_rows = backlog_rows
+        self.used_today = used_today
         self.executed = []
         self._result = []
         self.connection = self
@@ -177,6 +178,9 @@ class FakeCursor:
         return self._result
 
     def fetchone(self):
+        last = self.executed[-1][0] if self.executed else ''
+        if last.startswith("SELECT count(*) FROM model_calls WHERE model"):
+            return (self.used_today,)
         return None
 
     def close(self):
@@ -192,10 +196,14 @@ class FakeCursor:
         pass
 
 
-def _run_backlog(monkeypatch, texts, titles):
+def _run_backlog(monkeypatch, texts, titles, used_today=0, runs_after=0, translate=None):
     rows = [(f"g{i}", t, "опис", f"https://x/{i}", ["https://img"], "Radio Moldova", 1000 - i)
             for i, t in enumerate(titles)]
-    cur = FakeCursor(rows)
+    cur = FakeCursor(rows, used_today)
+    monkeypatch.setattr(main, 'runs_left_today', lambda now=None: runs_after)
+    monkeypatch.setattr(main, 'TRANSLATE_MODELS', ["gemini-3.6-flash"])
+    monkeypatch.setattr(main, 'EXHAUSTED_MODELS', set())
+    monkeypatch.setattr(main, 'MODEL_CALLS', [])
     monkeypatch.setattr(main, 'get_db_connection', lambda read_only=False: cur)
     monkeypatch.setattr(main, 'DRY_RUN', False)
     monkeypatch.setattr(main.time, 'sleep', lambda s: None)
@@ -207,15 +215,19 @@ def _run_backlog(monkeypatch, texts, titles):
         return batch, {}
     monkeypatch.setattr(main, 'deduplicate_news', fake_filter)
 
-    def fake_translate(client, prompt, n, models):
+    calls = []
+
+    def fake_translate(client, prompt, n, models, pauses=None):
+        calls.append((list(models), tuple(pauses)))
         main.MODEL_USAGE['translate'] = "gemini-3.5-flash-lite"
         return None, texts[:n]
-    monkeypatch.setattr(main, 'generate_news_texts', fake_translate)
+    monkeypatch.setattr(main, 'generate_news_texts', translate or fake_translate)
     sent = []
     monkeypatch.setattr(main, 'send_to_telegram', lambda text, url, src, imgs=None: sent.append(text) or True)
     stats = {"funnel": {"duplicates_removed_by_ai": 0}, "backlog": {}, "errors_count": 0, "tokens_used": 0,
              "published": {"total": 0, "ukraine_priority": 0, "with_images": 0, "text_only": 0, "sources": {}}}
     main.process_backlog(stats)
+    stats['_translate_calls'] = calls
     return cur, sent, stats
 
 
@@ -252,3 +264,95 @@ def test_report_shows_untranslated(monkeypatch):
     msg = main.build_analytics_message(stats, None)
     assert "🈳 Переклад не прийнято" in msg
     assert "румунські літери (3.5-flash-lite)" in msg
+
+
+# ---------- R-24: денний бюджет 3.6-flash, «розподіл на день», резерв 3.8-flash → 3.5-flash-lite ----------
+
+def test_budget_constants():
+    assert main.TRANSLATE_DAILY_BUDGET == 18
+    assert main.TRANSLATE_BUDGET_FALLBACK_MODELS == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert main.RUN_HOURS_LOCAL == (9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21)
+
+
+@pytest.mark.parametrize("hour,left", [(9, 10), (13, 6), (18, 1), (19, 1), (21, 0), (23, 0), (7, 11)])
+def test_runs_left_today(hour, left):
+    now = main.datetime.datetime(2026, 11, 29, hour, 5, tzinfo=main.ZoneInfo("Europe/Warsaw"))
+    assert main.runs_left_today(now) == left
+
+
+@pytest.mark.parametrize("used,after,allowed", [
+    (0, 10, 3),    # ранок: квоти досить — до 3 спроб
+    (12, 5, 1),    # 18-12=6, лишити 5 на 5 запусків -> 1
+    (10, 5, 3),    # 8-5=3
+    (11, 5, 2),    # 7-5=2
+    (17, 3, 1),    # лишилась 1 — хоча б одна спроба
+    (18, 0, 0),    # бюджет вичерпано
+    (25, 0, 0),
+    (16, 0, 2),    # останній запуск дня: усе, що лишилось, але не більше 3
+])
+def test_primary_attempts_allowed(used, after, allowed):
+    assert main.primary_attempts_allowed(used, after) == allowed
+
+
+def test_plan_translation_modes(monkeypatch):
+    monkeypatch.setattr(main, 'EXHAUSTED_MODELS', set())
+    assert main.plan_translation(["gemini-3.6-flash"], 0, 10) == (["gemini-3.6-flash"], (30, 60), 'primary')
+    assert main.plan_translation(["gemini-3.6-flash"], 11, 5) == (["gemini-3.6-flash"], (30,), 'primary')
+    assert main.plan_translation(["gemini-3.6-flash"], 12, 5) == (["gemini-3.6-flash"], (), 'primary')
+    assert main.plan_translation(["gemini-3.6-flash"], 18, 0) == (main.TRANSLATE_BUDGET_FALLBACK_MODELS, (30, 60), 'budget')
+    monkeypatch.setattr(main, 'EXHAUSTED_MODELS', {"gemini-3.6-flash"})
+    assert main.plan_translation(["gemini-3.6-flash"], 3, 5)[2] == 'quota'
+
+
+def test_backlog_budget_exhausted_uses_fallback(monkeypatch):
+    cur, sent, stats = _run_backlog(monkeypatch, ["<b>Уряд затвердив бюджет</b>\nТекст"],
+                                    ["Guvernul a aprobat bugetul pentru anul viitor"], used_today=18)
+    assert stats['_translate_calls'] == [(["gemini-3.8-flash", "gemini-3.5-flash-lite"], (30, 60))]
+    assert stats['translate_fallback'] == 'budget'
+    assert stats['translate_budget'] == {"model": "gemini-3.6-flash", "budget": 18, "used": 18}
+    q = [s for s, p in cur.executed if s.startswith("SELECT count(*) FROM model_calls WHERE model")]
+    assert q and "America/Los_Angeles" in q[0]
+
+
+def test_backlog_pacing_limits_attempts(monkeypatch):
+    cur, sent, stats = _run_backlog(monkeypatch, ["<b>Уряд затвердив бюджет</b>\nТекст"],
+                                    ["Guvernul a aprobat bugetul pentru anul viitor"], used_today=12, runs_after=5)
+    assert stats['_translate_calls'] == [(["gemini-3.6-flash"], ())]
+    assert 'translate_fallback' not in stats
+
+
+def test_backlog_429_switches_to_fallback_in_same_chunk(monkeypatch):
+    calls = []
+
+    def fake_translate(client, prompt, n, models, pauses=None):
+        calls.append(list(models))
+        if models[0] == "gemini-3.6-flash":
+            main.EXHAUSTED_MODELS.add("gemini-3.6-flash")
+            raise main.GeminiQuotaExhausted("429")
+        main.MODEL_USAGE['translate'] = "gemini-3.8-flash"
+        return None, ["<b>Уряд затвердив бюджет</b>\nТекст"][:n]
+    cur, sent, stats = _run_backlog(monkeypatch, None, ["Guvernul a aprobat bugetul pentru anul viitor"],
+                                    used_today=3, runs_after=5, translate=fake_translate)
+    assert calls == [["gemini-3.6-flash"], ["gemini-3.8-flash", "gemini-3.5-flash-lite"]]
+    assert len(sent) == 1
+    assert stats['translate_fallback'] == 'quota'
+
+
+def test_budget_counts_current_run_calls(monkeypatch):
+    monkeypatch.setattr(main, 'MODEL_CALLS', [{'model': 'gemini-3.6-flash'}, {'model': 'gemini-3.6-flash'},
+                                              {'model': 'gemini-3.5-flash-lite'}])
+    assert main.run_model_calls_count('gemini-3.6-flash') == 2
+
+
+def test_report_budget_lines():
+    stats = {
+        "execution_time": 1, "errors_count": 0, "gemini_retries": 0,
+        "funnel": {"scraped_total": 0, "already_seen": 0, "rejected_by_keywords": 0, "duplicates_removed_by_ai": 0},
+        "backlog": {"total_size": 0, "sources": {}},
+        "published": {"total": 1, "with_images": 1, "text_only": 0, "ukraine_priority": 0, "sources": {}},
+        "translate_budget": {"model": "gemini-3.6-flash", "budget": 18, "used": 18},
+        "translate_fallback": "budget",
+    }
+    msg = main.build_analytics_message(stats, None)
+    assert "💰 Бюджет 3.6-flash на добу Google: 18 з 18" in msg
+    assert "↪️ Переклад на резерві (3.8-flash → 3.5-flash-lite): бюджет за добу вичерпано" in msg
