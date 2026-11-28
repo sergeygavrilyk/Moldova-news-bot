@@ -102,7 +102,15 @@ SELECT model, COUNT(*) FROM model_calls
 WHERE task = 'translate' AND outcome = 'ok' AND created_at > NOW() - INTERVAL '7 days'
 GROUP BY 1 ORDER BY 2 DESC;
 ```
-У звіті адміну після кожного запуску — рядок `🧾 Спроби: 3-flash-preview 503 | 3.5-flash-lite ✅ | 3.6-flash ✅`.
+У звіті адміну після кожного запуску — рядок `🧾 Спроби: 3.5-flash-lite ✅ | 3.6-flash 503×2 | 3.6-flash ✅`.
+
+```sql
+-- З 28.11.2026 (R-23): яка модель фільтрувала / перекладала кожну новину
+SELECT translate_model, status, COUNT(*) FROM articles
+WHERE created_at > NOW() - INTERVAL '7 days' AND translate_model IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2;
+SELECT filter_model, COALESCE(rejection_reason, '(обрано)') AS decision, COUNT(*) FROM articles
+WHERE created_at > NOW() - INTERVAL '7 days' AND filter_model IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 3 DESC;
+```
 
 ## 5. Типові операції
 
@@ -143,7 +151,7 @@ UPDATE articles SET status = 'pending' WHERE guid = '<guid>';
 
 ### 5.5 Змінити модель Gemini
 Без правки коду:
-1. `python check_models.py` показує лише, які моделі **існують** для ключа, а не чи вони працюють і мають безкоштовну квоту. Реальна перевірка — workflow **«Check Gemini models»** (гілка `tools/check-gemini-models`; запускається push-ем у цю гілку): по одному запиту на модель, результат у Job Summary.
+1. `python check_models.py` показує лише, які моделі **існують** для ключа, а не чи вони працюють і мають безкоштовну квоту. Реальна перевірка — workflow **«Check Gemini models»** (з 28.11.2026 у `main`, лише ручний запуск після «так» власника — R-19): Actions → Check Gemini models → Run workflow. Порожнє поле «Моделі» = усі flash/lite/gemma-моделі зі списку Google API; по 3 запити на модель з паузою 20 с (переклад реального румунського заголовка), результат — вкладка Summary запуску.
 2. GitHub → **Settings → Secrets and variables → Actions → Variables** → `GEMINI_FILTER_MODELS` або `GEMINI_TRANSLATE_MODELS` — назви через кому, в порядку пріоритету. Видалити змінну = повернути значення за замовчуванням з `main.py`.
 3. Наступний звіт адміну покаже в рядку `🤖 Моделі`, яка модель відповіла.
 
@@ -222,6 +230,7 @@ UPDATE articles SET status = 'pending' WHERE guid = '<guid>';
 
 ### 6.4 Текст з «дивними» літерами чи румунськими словами
 Додайте символ у словник `HOMOGLYPHS` (`generate_news_texts`) або посильте правило 4 промпту перекладу.
+Неперекладений **заголовок** бот з 28.11.2026 ловить сам (`untranslated_title_reason`, R-23): у звіті «🈳 Переклад не прийнято», новина лишається в черзі. Румунські слова в тексті новини (не в заголовку) код не перевіряє.
 
 ## 7. Розгортання з нуля
 1. Supabase: новий проєкт → SQL Editor → виконати `db/schema.sql`.

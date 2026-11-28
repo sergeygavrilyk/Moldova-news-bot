@@ -48,7 +48,9 @@ def setup_database():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             rejection_reason TEXT,
             embedding vector,
-            published_at TIMESTAMP
+            published_at TIMESTAMP,
+            filter_model VARCHAR(64),
+            translate_model VARCHAR(64)
         )
         """)
 
@@ -56,6 +58,9 @@ def setup_database():
         cursor.execute("ALTER TABLE articles ADD COLUMN IF NOT EXISTS rejection_reason TEXT")
         cursor.execute("ALTER TABLE articles ADD COLUMN IF NOT EXISTS embedding vector")
         cursor.execute("ALTER TABLE articles ADD COLUMN IF NOT EXISTS published_at TIMESTAMP")
+        # R-23 (28.11.2026): яка модель фільтрувала / перекладала новину — для аналізу якості моделей
+        cursor.execute("ALTER TABLE articles ADD COLUMN IF NOT EXISTS filter_model VARCHAR(64)")
+        cursor.execute("ALTER TABLE articles ADD COLUMN IF NOT EXISTS translate_model VARCHAR(64)")
 
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS model_calls (

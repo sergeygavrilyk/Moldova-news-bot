@@ -49,12 +49,16 @@ CREATE TABLE IF NOT EXISTS articles (
     created_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,  -- час UTC
     rejection_reason  TEXT,
     embedding         vector,                         -- gemini-embedding-001, 3072 виміри
-    published_at      TIMESTAMP                       -- час публікації на сайті (UTC), з RSS; NULL — дати немає (D-14)
+    published_at      TIMESTAMP,                      -- час публікації на сайті (UTC), з RSS; NULL — дати немає (D-14)
+    filter_model      VARCHAR(64),                    -- модель, що ухвалила рішення фільтра (rejected / обрана в партію), R-23
+    translate_model   VARCHAR(64)                     -- модель, що перекладала (sent / uncertain / failed), R-23
 );
 
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS embedding vector;
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS filter_model VARCHAR(64);
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS translate_model VARCHAR(64);
 
 -- ---------------------------------------------------------------------
 -- Аналітика запусків (по рядку на кожен запуск main.py).

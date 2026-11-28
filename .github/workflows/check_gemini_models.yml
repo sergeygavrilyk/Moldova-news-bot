@@ -1,0 +1,38 @@
+name: Check Gemini models
+
+# Перевіряє, які моделі Gemini реально відповідають для GEMINI_API_KEY (T-16, R-23).
+# Кожна модель = ATTEMPTS коротких запитів з її денної квоти. Нічого не публікує і не пише в БД.
+# Лише ручний запуск і лише після «так» власника (R-19). Результат — вкладка Summary запуску.
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Моделі через кому (порожньо = усі flash/lite/gemma зі списку Google API)"
+        required: false
+        default: ""
+      attempts:
+        description: "Спроб на модель"
+        required: false
+        default: "3"
+      pause_seconds:
+        description: "Пауза між колами спроб, с"
+        required: false
+        default: "20"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: pip install requests==2.34.2
+      - name: Check models
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODELS_TO_CHECK: ${{ inputs.models }}
+          ATTEMPTS: ${{ inputs.attempts }}
+          PAUSE_SECONDS: ${{ inputs.pause_seconds }}
+        run: python tools/check_gemini_models.py

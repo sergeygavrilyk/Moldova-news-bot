@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 import cloudscraper
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_not_exception_type, retry_if_exception_type
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from typing import Literal
 from pydantic import BaseModel, Field
 
@@ -83,15 +83,18 @@ client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(tim
 # gemini-3.8-flash — періодично 503 (перевантаження).
 # Знято з обігу 08.10.2026 (docs/deprecations): gemini-3.5-flash -> переадресація на 3.6-flash,
 # gemini-3.7-flash -> на 3.8-flash — НЕ використовувати (фактично витрачають квоту інших моделей).
-# Фільтр: gemini-3-flash-preview (окрема flash-модель, не перетинається з моделями перекладу) -> lite як резерв.
+# Фільтр: lite-моделі. gemini-3-flash-preview прибрано 28.11.2026 (рішення власника, R-23): за model_calls
+# 16–28.11 відповідала лише в 10 % спроб, кожна відмова 504 тримала запуск ~90 с.
 # gemini-3.1-flash-lite: відключення не раніше 07.05.2027.
 # Переклад (R-16, 04.11.2026): 3.6-flash першою — за model_calls 30.10–04.11 вона відповідала в 64 % спроб,
 # 3.8-flash — лише в 23 % (решта 503/504 з очікуванням ~1 хв); квота жодного разу не вичерпувалась.
 # Переклад БЕЗ lite (05.11.2026, рішення власника): 3.5-flash-lite перекладає погано («держзраку» 03.11,
 # «Дорин Жунгиету» 30.10). Якщо обидві flash-моделі недоступні — партія лишається 'pending' до наступного
 # запуску (надолуження +3). Lite — лише аварійний резерв: LITE_FALLBACK_AFTER_FAILED_RUNS невдалих запусків поспіль.
-DEFAULT_FILTER_MODELS = "gemini-3-flash-preview,gemini-3.5-flash-lite,gemini-3.1-flash-lite"
-DEFAULT_TRANSLATE_MODELS = "gemini-3.6-flash,gemini-3.8-flash"
+# Переклад лише 3.6-flash, до 3 спроб (28.11.2026, рішення власника, R-23): за model_calls з 09.11 повтор
+# 3.6-flash урятував переклад у 21 запуску, а 3.8-flash — у 6; 3.8-flash 23–28.11 відповіла 1 раз з 33.
+DEFAULT_FILTER_MODELS = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+DEFAULT_TRANSLATE_MODELS = "gemini-3.6-flash"
 
 def parse_models(env_name, default):
     raw = os.getenv(env_name) or default
@@ -100,9 +103,12 @@ def parse_models(env_name, default):
 FILTER_MODELS = parse_models('GEMINI_FILTER_MODELS', DEFAULT_FILTER_MODELS)
 TRANSLATE_MODELS = parse_models('GEMINI_TRANSLATE_MODELS', DEFAULT_TRANSLATE_MODELS)
 
-# D-26 (M3): скільки разів пробувати весь каскад моделей, якщо всі відмовили не через квоту.
-# Було 4 (до 12 викликів і ризик не вкластися в 20 хв); 2 — один повтор: 31.10 саме він урятував переклад.
-GEMINI_CASCADE_ATTEMPTS = 2
+# Повтори каскаду (R-23, 28.11.2026, рішення власника): якщо всі моделі відмовили не через квоту — пауза
+# і ще один цикл. Скільки пауз — стільки повторів: фільтр 2 цикли (пауза 30 с), переклад 3 спроби (30 с, 60 с).
+# Було (D-26, PR #20): 2 цикли з паузою ~5 с (фільтр) / ~15 с (переклад) + 5 с після кожної моделі.
+# 503 «high demand» — короткі хвилі перевантаження, тож повтор через паузу має більше шансів.
+FILTER_CYCLE_PAUSES = (30,)
+TRANSLATE_CYCLE_PAUSES = (30, 60)
 # D-23: таймаут одного запиту фільтра. Основна модель фільтра часто «висить» ~180 с і віддає 504;
 # вдалі відповіді — у 10 з 11 випадків до 80 с (дані model_calls 30.10–03.11). Переклад — 180 с (клієнт).
 FILTER_TIMEOUT_MS = 90_000
@@ -156,13 +162,14 @@ def model_calls_summary():
 
 def run_model_cascade(task, models, call):
     """Пробує моделі по черзі. Квота вичерпана (429) -> модель пропускається до кінця запуску
-    і одразу береться наступна; інша помилка -> пауза 5 с і наступна модель."""
+    і одразу береться наступна; інша помилка -> пауза 5 с і наступна модель (після останньої моделі
+    паузи немає — далі пауза між циклами в run_cascade_cycles)."""
     available = [m for m in models if m not in EXHAUSTED_MODELS]
     if not available:
         raise GeminiQuotaExhausted(f"{task}: квоту вичерпано для всіх моделей ({', '.join(models)})")
 
     last_error = None
-    for model in available:
+    for pos, model in enumerate(available):
         started = time.time()
         try:
             result = call(model)
@@ -180,12 +187,27 @@ def run_model_cascade(task, models, call):
                 logging.warning(f"⛽ {task}: квоту моделі {model} вичерпано — переходимо до наступної")
             else:
                 logging.warning(f"⚠️ {task}: модель {model} недоступна ({e}). Перемикаємось...")
-                time.sleep(5)
+                if pos < len(available) - 1:
+                    time.sleep(5)
 
     if all(m in EXHAUSTED_MODELS for m in available):
         raise GeminiQuotaExhausted(f"{task}: квоту вичерпано для всіх моделей ({', '.join(models)})")
-    # Інша помилка — її підхопить @retry (tenacity) і повторить каскад після паузи
+    # Інша помилка — її підхопить run_cascade_cycles і повторить каскад після паузи
     raise last_error
+
+def run_cascade_cycles(task, models, call, pauses):
+    """Каскад моделей, повторений після кожної паузи з pauses (секунди): len(pauses) + 1 циклів.
+    Квота вичерпана для всіх моделей -> одразу здаємося (повтори в цьому запуску не допоможуть)."""
+    for cycle in range(len(pauses) + 1):
+        try:
+            return run_model_cascade(task, models, call)
+        except GeminiQuotaExhausted:
+            raise
+        except Exception as e:
+            if cycle >= len(pauses):
+                raise
+            logging.warning(f"🔁 {task}: усі моделі відмовили ({type(e).__name__}) — пауза {pauses[cycle]} с і ще одна спроба")
+            time.sleep(pauses[cycle])
 
 # «Пам'ять» про недоступні моделі (I-07, як у хорватському боті — його T-21/R-19): модель, яка в останніх
 # MODEL_DEMOTE_AFTER_RUNS запусках, де її пробували (за MODEL_MEMORY_LOOKBACK_HOURS), не відповіла жодного разу
@@ -377,7 +399,11 @@ def build_analytics_message(stats, tokens):
     if stats.get('lite_fallback'):
         lines.append(f"🆘 Резерв {TRANSLATE_FALLBACK_MODEL} для перекладу: {LITE_FALLBACK_AFTER_FAILED_RUNS} запуски поспіль без перекладу")
     if stats.get('translation_deferred'):
-        lines.append(f"⏸ Переклад відкладено: {stats['translation_deferred']} новин лишились у черзі (flash-моделі недоступні)")
+        lines.append(f"⏸ Переклад відкладено: {stats['translation_deferred']} новин лишились у черзі (моделі перекладу недоступні)")
+    if stats.get('untranslated'):
+        lines.append(f"🈳 Переклад не прийнято (заголовок не перекладено), новини лишились у черзі: {len(stats['untranslated'])}")
+        for u in stats['untranslated']:
+            lines.append(f"• {esc(_short(u['title'], 70))} → {esc(u['reason'])} ({esc((u.get('model') or '—').replace('gemini-', ''))})")
     if published.get('uncertain'):
         lines.append(f"❓ Telegram не підтвердив відправку: {published['uncertain']} (пост міг вийти — перевірте канал; повторно не надсилались)")
     if stats.get('send_deferred'):
@@ -592,10 +618,8 @@ SAFETY_OFF = [
     types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="BLOCK_NONE"),
 ]
 
-# Повтори tenacity: лише для тимчасових збоїв. Якщо квоту вичерпано для всіх моделей —
-# одразу здаємося (повтори в цьому запуску не допоможуть і лише марнують час).
-@retry(stop=stop_after_attempt(GEMINI_CASCADE_ATTEMPTS), wait=wait_exponential(multiplier=2, min=5, max=60),
-       retry=retry_if_not_exception_type(GeminiQuotaExhausted), reraise=True)
+# Повтори каскаду — run_cascade_cycles (FILTER_CYCLE_PAUSES / TRANSLATE_CYCLE_PAUSES): лише для тимчасових
+# збоїв. Якщо квоту вичерпано для всіх моделей — одразу здаємося.
 def call_gemini_json(client, prompt):
     # Фільтр/дедуплікація: потрібен лише JSON за схемою -> lite-моделі з великою квотою (FILTER_MODELS)
     def call(model):
@@ -615,10 +639,8 @@ def call_gemini_json(client, prompt):
             raise ValueError(f"Порожня відповідь (None) з моделі {model}")
         return response
 
-    return run_model_cascade("filter", FILTER_MODELS, call)
+    return run_cascade_cycles("filter", FILTER_MODELS, call, FILTER_CYCLE_PAUSES)
 
-@retry(stop=stop_after_attempt(GEMINI_CASCADE_ATTEMPTS), wait=wait_exponential(multiplier=2, min=15, max=60),
-       retry=retry_if_not_exception_type(GeminiQuotaExhausted), reraise=True)
 def generate_news_texts(client, prompt, expected_count, models=None):
     # Переклад: flash-моделі, lite — лише останній резерв (TRANSLATE_MODELS)
     def call(model):
@@ -658,7 +680,7 @@ def generate_news_texts(client, prompt, expected_count, models=None):
 
         return response, texts
 
-    return run_model_cascade("translate", models or TRANSLATE_MODELS, call)
+    return run_cascade_cycles("translate", models or TRANSLATE_MODELS, call, TRANSLATE_CYCLE_PAUSES)
 
 # ================= TELEGRAM HTML (D-12, D-19) =================
 # Теги, які розуміє Telegram parse_mode=HTML
@@ -1354,8 +1376,8 @@ def process_backlog(stats):
                     'detail': item.get('reject_detail', ''), 'entities': item.get('reject_entities', []),
                 })
                 cursor.execute(
-                    "UPDATE articles SET status = 'rejected', rejection_reason = %s WHERE guid = %s",
-                    (reason, guid)
+                    "UPDATE articles SET status = 'rejected', rejection_reason = %s, filter_model = %s WHERE guid = %s",
+                    (reason, MODEL_USAGE.get('filter'), guid)
                 )
         conn.commit()
     except Exception as db_err:
@@ -1374,7 +1396,8 @@ def process_backlog(stats):
     # ЗАХИСТ ВІД ДУБЛЮВАННЯ: одразу переводимо обрану партію в статус 'processing'
     batch_guids = [item['guid'] for item in batch]
     try:
-        cursor.execute("UPDATE articles SET status = 'processing' WHERE guid = ANY(%s)", (batch_guids,))
+        cursor.execute("UPDATE articles SET status = 'processing', filter_model = %s WHERE guid = ANY(%s)",
+                       (MODEL_USAGE.get('filter'), batch_guids))
         conn.commit()
     except Exception as db_err:
         logging.error(f"Помилка встановлення статусу processing: {db_err}")
@@ -1435,6 +1458,7 @@ def process_backlog(stats):
 
         # Модель, що відповіла, — першою для наступних частин (не чекати знову на недоступні)
         ok_model = MODEL_USAGE.get('translate')
+        chunk_model = ok_model  # пишеться в articles.translate_model (R-23)
         if ok_model in translate_models:
             translate_models = [ok_model] + [m for m in translate_models if m != ok_model]
 
@@ -1449,6 +1473,16 @@ def process_backlog(stats):
                 time_is_up = True
                 break
             
+            # R-23: неперекладений заголовок — новину не публікуємо, вона повертається в чергу
+            untranslated = untranslated_title_reason(generated_texts[idx], item.get('title'))
+            if untranslated:
+                logging.warning(f"🈳 Переклад не прийнято ({untranslated}, {chunk_model}): {item.get('title', '')[:70]} — новина лишається в черзі")
+                stats["errors_count"] += 1
+                stats.setdefault("untranslated", []).append(
+                    {'title': item.get('title', ''), 'reason': untranslated, 'model': chunk_model})
+                return_to_pending([item['guid']])
+                continue
+
             images = item.get('image_urls', [])
             post_text = apply_update_prefix(generated_texts[idx], item.get('is_update', False))
             sent = send_to_telegram(post_text, item['url'], item.get('source', 'Джерело'), images)
@@ -1456,13 +1490,15 @@ def process_backlog(stats):
                 stats["errors_count"] += 1
                 stats["published"]["uncertain"] = stats["published"].get("uncertain", 0) + 1
                 try:
-                    cursor.execute("UPDATE articles SET status = 'uncertain' WHERE guid = %s", (item['guid'],))
+                    cursor.execute("UPDATE articles SET status = 'uncertain', translate_model = %s WHERE guid = %s",
+                                   (chunk_model, item['guid']))
                     conn.commit()
                 except Exception as db_err:
                     logging.error(f"Помилка оновлення статусу uncertain в БД: {db_err}")
             elif sent:
                 try:
-                    cursor.execute("UPDATE articles SET status = 'sent' WHERE guid = %s", (item['guid'],))
+                    cursor.execute("UPDATE articles SET status = 'sent', translate_model = %s WHERE guid = %s",
+                                   (chunk_model, item['guid']))
                     conn.commit()
                     stats["published"]["total"] += 1
                     if is_ukraine_related(item):
@@ -1479,7 +1515,8 @@ def process_backlog(stats):
             else:
                 stats["errors_count"] += 1
                 try:
-                    cursor.execute("UPDATE articles SET status = 'failed' WHERE guid = %s", (item['guid'],))
+                    cursor.execute("UPDATE articles SET status = 'failed', translate_model = %s WHERE guid = %s",
+                                   (chunk_model, item['guid']))
                     conn.commit()
                 except Exception as db_err:
                     logging.error(f"Помилка оновлення статусу failed в БД: {db_err}")
@@ -1547,6 +1584,40 @@ def apply_update_prefix(text, is_update):
     if text.lower().startswith('<b>'):
         return text[:3] + UPDATE_PREFIX + text[3:]
     return UPDATE_PREFIX + text
+
+# Перевірка перекладу (R-23, 28.11.2026, рішення власника; частина D-25). Заголовок вважається неперекладеним, якщо в
+# ньому є румунські літери (ă â î ș ț; ş ţ — ті самі літери в старому кодуванні), російські літери, яких немає
+# в українській (ы э ъ ё), або він збігається з оригіналом. Така новина не публікується і повертається в чергу,
+# решта новин частини публікується. Інцидент 28.11: резервна 3.5-flash-lite лишила румунський заголовок.
+UNTRANSLATED_RO_LETTERS_RE = re.compile(r'[ăâîșțşţĂÂÎȘȚŞŢ]')
+UNTRANSLATED_RU_LETTERS_RE = re.compile(r'[ыэъёЫЭЪЁ]')
+_POST_TITLE_RE = re.compile(r'\s*<b>(.*?)</b>', re.I | re.S)
+
+def post_title(text):
+    """Заголовок готового тексту: перший <b>…</b> на початку, інакше — перший непорожній рядок; без тегів і «ОНОВЛЕНО»."""
+    text = text or ''
+    m = _POST_TITLE_RE.match(text)
+    if m:
+        raw = m.group(1)
+    else:
+        raw = next((line for line in text.splitlines() if line.strip()), '')
+    return _MODEL_UPDATE_PREFIX_RE.sub('', html_to_plain(raw)).strip()
+
+def _title_key(title):
+    """Для порівняння з оригіналом: без значків, розділових знаків і регістру; «ё» = «е»."""
+    return ' '.join(re.sub(r'[^\w]+', ' ', (title or '').casefold().replace('ё', 'е')).split())
+
+def untranslated_title_reason(text, original_title):
+    """None — заголовок перекладено; інакше — причина для логу й звіту."""
+    title = post_title(text)
+    if UNTRANSLATED_RO_LETTERS_RE.search(title):
+        return "румунські літери"
+    if UNTRANSLATED_RU_LETTERS_RE.search(title):
+        return "російські літери"
+    key = _title_key(title)
+    if key and key == _title_key(original_title):
+        return "як в оригіналі"
+    return None
 
 DRY_RUN_HEADER = "🧪 <b>ТЕСТ — не опубліковано в каналі</b>\n\n"
 
