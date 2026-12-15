@@ -84,7 +84,7 @@ client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(tim
 # gemini-3.8-flash — періодично 503 (перевантаження).
 # Знято з обігу 08.10.2026 (docs/deprecations): gemini-3.5-flash -> переадресація на 3.6-flash,
 # gemini-3.7-flash -> на 3.8-flash — НЕ використовувати (фактично витрачають квоту інших моделей).
-# Фільтр: lite-моделі. gemini-3-flash-preview прибрано 28.11.2026 (рішення власника, R-23): за model_calls
+# Фільтр до 15.12.2026: lite-моделі. gemini-3-flash-preview прибрано 28.11.2026 (рішення власника, R-23): за model_calls
 # 16–28.11 відповідала лише в 10 % спроб, кожна відмова 504 тримала запуск ~90 с.
 # gemini-3.1-flash-lite: відключення не раніше 07.05.2027.
 # Переклад (R-16, 04.11.2026): 3.6-flash першою — за model_calls 30.10–04.11 вона відповідала в 64 % спроб,
@@ -94,7 +94,10 @@ client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(tim
 # запуску (надолуження +3). Lite — лише аварійний резерв: LITE_FALLBACK_AFTER_FAILED_RUNS невдалих запусків поспіль.
 # Переклад лише 3.6-flash, до 3 спроб (28.11.2026, рішення власника, R-23): за model_calls з 09.11 повтор
 # 3.6-flash урятував переклад у 21 запуску, а 3.8-flash — у 6; 3.8-flash 23–28.11 відповіла 1 раз з 33.
-DEFAULT_FILTER_MODELS = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+# Фільтр (15.12.2026, рішення власника, R-27): Gemma 4 31B -> Gemini 4 Hydrogen -> 3.6-flash -> 3.5-flash-lite
+# (було 3.5-flash-lite -> 3.1-flash-lite). Квоти Hydrogen і 3.6-flash (по 20 на добу) спільні з перекладом:
+# model_calls_today рахує спроби моделі в обох задачах, тож фільтр зменшує і денний бюджет перекладу (R-24).
+DEFAULT_FILTER_MODELS = "gemma-4-31b-it,gemini-4-hydrogen,gemini-3.6-flash,gemini-3.5-flash-lite"
 # Запасні моделі перекладу після 3.6-flash, перед lite (15.12.2026, рішення власника, R-25): Gemma 4 31B і
 # Gemini 4 Hydrogen — у кожної своя денна квота. У хорватському боті 12–15.12 вони відповіли 9 з 28 і 10 з 19 разів.
 DEFAULT_TRANSLATE_MODELS = "gemini-3.6-flash,gemma-4-31b-it,gemini-4-hydrogen"
@@ -656,8 +659,20 @@ SAFETY_OFF = [
 
 # Повтори каскаду — run_cascade_cycles (FILTER_CYCLE_PAUSES / TRANSLATE_CYCLE_PAUSES): лише для тимчасових
 # збоїв. Якщо квоту вичерпано для всіх моделей — одразу здаємося.
+def parse_filter_json(text):
+    """JSON-об'єкт відповіді фільтра (модель інколи загортає його в ```); ValueError, якщо це не він."""
+    text = text.strip()
+    if "```json" in text:
+        text = text.split("```json")[1].split("```")[0].strip()
+    elif "```" in text:
+        text = text.split("```")[1].split("```")[0].strip()
+    data = json.loads(text)
+    if not isinstance(data, dict) or not isinstance(data.get("keep"), list):
+        raise ValueError("Відповідь фільтра без списку keep")
+    return data
+
 def call_gemini_json(client, prompt):
-    # Фільтр/дедуплікація: потрібен лише JSON за схемою -> lite-моделі з великою квотою (FILTER_MODELS)
+    # Фільтр/дедуплікація: JSON за схемою NewsFilterResponse, каскад FILTER_MODELS (R-27)
     def call(model):
         response = client.models.generate_content(
             model=model,
@@ -673,6 +688,7 @@ def call_gemini_json(client, prompt):
         # ЗАХИСТ: Перевірка на порожню відповідь
         if not response or not getattr(response, 'text', None):
             raise ValueError(f"Порожня відповідь (None) з моделі {model}")
+        parse_filter_json(response.text)  # зіпсований JSON -> наступна модель, а не втрачений запуск (R-27)
         return response
 
     return run_cascade_cycles("filter", FILTER_MODELS, call, FILTER_CYCLE_PAUSES)
@@ -888,7 +904,7 @@ def deduplicate_news(client, articles, recent_history=None, stats=None):
     Порівняй залишених кандидатів зі списком <HISTORY>. Якщо "коренева подія" кандидата ВЖЕ згадувалася в історії — БЕЗЖАЛЬНО ВІДХИЛЯЙ кандидата. 
     Ми НЕ публікуємо "нові подробиці", "реакції влади" чи "продовження розслідування" вчорашніх подій. Це інформаційний шум. 
     (ЗАЛИШАЙ кандидатів з історією ТІЛЬКИ у випадку кардинальної розв'язки: наприклад, злочинця спіймали, суд виніс остаточний вирок, потерпілий помер). Кожного такого кандидата додай також у масив "updates" — система позначить його як оновлення.
-    Якщо в кандидата є поле "similar_published" — система знайшла вже опубліковану новину, дуже схожу за змістом ("title" — її заголовок, "similarity" — схожість від 0 до 1). ОБОВ'ЯЗКОВО порівняй з нею кореневу подію кандидата, навіть якщо вони написані різними мовами (румунська, російська, англійська). Якщо це та сама коренева подія — відхиляй як "Вже публікувалось". Схожість — лише підказка: різні події на одну тему не відхиляй.
+    Якщо в кандидата є поле "similar_published" — система знайшла вже опубліковану новину, дуже схожу за змістом ("title" — її заголовок, "description" — початок її тексту, "similarity" — схожість від 0 до 1). ОБОВ'ЯЗКОВО порівняй з нею кореневу подію кандидата, навіть якщо вони написані різними мовами (румунська, російська, англійська). Якщо це та сама коренева подія — відхиляй як "Вже публікувалось". Схожість — лише підказка: різні події на одну тему не відхиляй.
 
     КРОК 4. СТОП-ТЕМИ (ЩО БЕЗЖАЛЬНО ВІДХИЛЯТИ): 
     1. СПОРТ: Будь-які матчі, турніри, результати, трансфери, спортсмени.
@@ -931,15 +947,8 @@ def deduplicate_news(client, articles, recent_history=None, stats=None):
         if stats is not None and getattr(response, 'usage_metadata', None): 
             stats["tokens_used"] += response.usage_metadata.total_token_count
             
-        text_response = response.text.strip()
-        logging.info(f"Відповідь Gemini (фільтрація): {text_response}")
-        
-        if "```json" in text_response:
-            text_response = text_response.split("```json")[1].split("```")[0].strip()
-        elif "```" in text_response:
-            text_response = text_response.split("```")[1].split("```")[0].strip()
-
-        data = json.loads(text_response)  
+        logging.info(f"Відповідь Gemini (фільтрація): {response.text.strip()}")
+        data = parse_filter_json(response.text)
         
         # dict.fromkeys — прибираємо повтори ID, зберігаючи порядок (D-13: інакше новина вийде двічі)
         keep_ids = list(dict.fromkeys(int(item) for item in data.get("keep", []) if str(item).isdigit()))
@@ -1269,16 +1278,16 @@ def conn_rollback(cursor):
 GREY_ZONE_MIN_SIMILARITY = 0.85
 
 def find_similar_published(cursor, guids, min_similarity=GREY_ZONE_MIN_SIMILARITY):
-    """D-29: {guid: {"title", "similarity"}} — найсхожіший опублікований ('sent') пост за 3 дні,
-    якщо схожість >= min_similarity. Кандидати без вектора в БД (напр., нові статті в DRY_RUN) — без підказки."""
+    """D-29: {guid: {"title", "description", "similarity"}} — найсхожіший опублікований ('sent') пост за 3 дні,
+    якщо схожість >= min_similarity. description — опис з RSS (R-26), щоб фільтр порівнював факти, а не лише заголовки. Кандидати без вектора в БД (напр., нові статті в DRY_RUN) — без підказки."""
     if not guids:
         return {}
     try:
         cursor.execute("""
-            SELECT c.guid, nn.title, nn.similarity
+            SELECT c.guid, nn.title, nn.description, nn.similarity
             FROM articles c
             CROSS JOIN LATERAL (
-                SELECT a.title, 1 - (a.embedding <=> c.embedding) AS similarity
+                SELECT a.title, a.description, 1 - (a.embedding <=> c.embedding) AS similarity
                 FROM articles a
                 WHERE a.status = 'sent'
                   AND a.created_at > NOW() - INTERVAL '3 days'
@@ -1295,8 +1304,8 @@ def find_similar_published(cursor, guids, min_similarity=GREY_ZONE_MIN_SIMILARIT
         conn_rollback(cursor)
         return {}
     return {
-        guid: {"title": title, "similarity": round(float(sim), 2)}
-        for guid, title, sim in rows
+        guid: {"title": title, "description": description or "", "similarity": round(float(sim), 2)}
+        for guid, title, description, sim in rows
         if sim is not None and float(sim) >= min_similarity
     }
 
