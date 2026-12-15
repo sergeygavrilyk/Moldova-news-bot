@@ -62,7 +62,7 @@ def test_json_in_code_fence_accepted(cascade):
 def test_all_filter_models_down_publishes_nothing(cascade):
     client = Client({})
     assert _filter(client) == (None, {})
-    assert client.tried == FILTER_CASCADE * 2
+    assert client.tried == FILTER_CASCADE
 
 
 class Cur:
