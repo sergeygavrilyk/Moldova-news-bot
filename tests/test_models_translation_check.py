@@ -34,7 +34,7 @@ def sleeps(monkeypatch):
 def test_default_models():
     assert main.DEFAULT_TRANSLATE_MODELS == "gemini-3.6-flash,gemma-4-31b-it,gemini-4-hydrogen"
     assert main.TRANSLATE_PRIMARY_MODEL == "gemini-3.6-flash"
-    assert main.DEFAULT_FILTER_MODELS == "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+    assert main.DEFAULT_FILTER_MODELS == "gemma-4-31b-it,gemini-4-hydrogen,gemini-3.6-flash,gemini-3.5-flash-lite"
     assert main.TRANSLATE_CYCLE_PAUSES == (30, 60)
     assert main.FILTER_CYCLE_PAUSES == (30,)
 
