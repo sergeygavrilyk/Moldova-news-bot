@@ -73,17 +73,49 @@ def test_translate_ok_on_third_attempt(sleeps):
     assert main.MODEL_USAGE['translate'] == "gemini-3.6-flash"
 
 
-def test_filter_two_cycles_pause_30_and_5_between_models(sleeps):
+FILTER_CASCADE = ["gemma-4-31b-it", "gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+
+
+class ReadTimeout(Exception):
+    pass
+
+
+@pytest.mark.parametrize("error", [Err503, ReadTimeout])
+def test_filter_no_retry_after_503(sleeps, error):
+    """R-28: 4 моделі по 503 / таймауту -> 4 виклики, а не 8, і без паузи 30 с."""
     tried = []
 
     def call(model):
         tried.append(model)
-        raise Err503()
-    models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+        raise error()
+    with pytest.raises(error):
+        main.run_cascade_cycles("filter", FILTER_CASCADE, call, main.FILTER_CYCLE_PAUSES)
+    assert tried == FILTER_CASCADE
+    assert sleeps == [5, 5, 5]
+
+
+def test_filter_second_cycle_only_for_other_errors(sleeps):
+    """Зіпсована відповідь чи обрив з'єднання — ще одна спроба; моделі з 503 і 429 удруге не викликаємо."""
+    errors = {"gemma-4-31b-it": ValueError("зіпсований JSON"), "gemini-4-hydrogen": Err503(),
+              "gemini-3.6-flash": Err429(), "gemini-3.5-flash-lite": ConnectionError("connection reset")}
+    tried = []
+
+    def call(model):
+        tried.append(model)
+        raise errors[model]
+    with pytest.raises(ConnectionError):
+        main.run_cascade_cycles("filter", FILTER_CASCADE, call, main.FILTER_CYCLE_PAUSES)
+    assert tried == FILTER_CASCADE + ["gemma-4-31b-it", "gemini-3.5-flash-lite"]
+    assert 30 in sleeps
+
+
+def test_filter_503_and_quota_give_up_at_once(sleeps):
+    def call(model):
+        raise Err429() if model == "gemini-3.6-flash" else Err503()
     with pytest.raises(Err503):
-        main.run_cascade_cycles("filter", models, call, main.FILTER_CYCLE_PAUSES)
-    assert tried == models * 2
-    assert sleeps == [5, 30, 5]
+        main.run_cascade_cycles("filter", FILTER_CASCADE, call, main.FILTER_CYCLE_PAUSES)
+    assert len(main.MODEL_CALLS) == 4
+    assert 30 not in sleeps
 
 
 def test_quota_stops_without_pauses(sleeps):
@@ -116,7 +148,7 @@ def test_generate_news_texts_uses_translate_pauses(sleeps, monkeypatch):
 def test_call_gemini_json_uses_filter_pauses(sleeps, monkeypatch):
     class Resp:
         text = '{"keep": []}'
-    attempts = iter([Err503(), Err503(), Resp()])
+    attempts = iter([ConnectionError("connection reset"), ConnectionError("connection reset"), Resp()])
 
     class Models:
         def generate_content(self, **kw):
@@ -473,4 +505,4 @@ def test_time_limit_does_not_touch_filter(monkeypatch, sleeps):
     clock[0] += main.RUN_TIME_BUDGET_SECONDS + 1
     with pytest.raises(Err503):
         main.run_cascade_cycles("filter", ["a", "b"], call, main.FILTER_CYCLE_PAUSES)
-    assert tried == ["a", "b", "a", "b"]
+    assert tried == ["a", "b"]  # друга модель викликана попри ліміт; повтору після 503 немає (R-28)

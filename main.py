@@ -118,6 +118,10 @@ TRANSLATE_PRIMARY_MODEL = TRANSLATE_MODELS[0]
 # 503 «high demand» — короткі хвилі перевантаження, тож повтор через паузу має більше шансів.
 FILTER_CYCLE_PAUSES = (30,)
 TRANSLATE_CYCLE_PAUSES = (30, 60)
+# Чи повторювати в наступному циклі модель, яка не відповіла (503 / 504 / таймаут). Фільтр — ні (15.12.2026,
+# рішення власника, R-28; як у хорватському боті — його R-19): кожен повтор коштує запит денної квоти. Другий цикл
+# фільтра лишається для інших збоїв (зіпсований JSON, обрив з'єднання). Переклад — без змін (R-23, R-24).
+RETRY_AFTER_503 = {"filter": False, "translate": True}
 
 # Денний бюджет основної моделі перекладу (R-24, 28.11.2026, рішення власника). Безкоштовний тариф: у кожної
 # flash-моделі 20 запитів на добу Google (скидається опівночі за тихоокеанським часом = 09:00 Europe/Warsaw),
@@ -229,8 +233,11 @@ def run_model_cascade(task, models, call):
 
 def run_cascade_cycles(task, models, call, pauses):
     """Каскад моделей, повторений після кожної паузи з pauses (секунди): len(pauses) + 1 циклів.
-    Квота вичерпана для всіх моделей -> одразу здаємося (повтори в цьому запуску не допоможуть)."""
+    Квота вичерпана для всіх моделей -> одразу здаємося (повтори в цьому запуску не допоможуть).
+    RETRY_AFTER_503[task] = False -> модель, що не відповіла (503 / 504 / таймаут), у наступний цикл не йде;
+    якщо таких моделей — увесь каскад, здаємося одразу, без паузи (R-28)."""
     for cycle in range(len(pauses) + 1):
+        calls_before = len(MODEL_CALLS)
         try:
             return run_model_cascade(task, models, call)
         except GeminiQuotaExhausted:
@@ -238,6 +245,11 @@ def run_cascade_cycles(task, models, call, pauses):
         except Exception as e:
             if cycle >= len(pauses) or translate_time_is_up(task):
                 raise
+            if not RETRY_AFTER_503[task]:
+                silent = {c['model'] for c in MODEL_CALLS[calls_before:] if c['outcome'] in MODEL_FAILURE_OUTCOMES}
+                models = [m for m in models if m not in silent and m not in EXHAUSTED_MODELS]
+                if not models:
+                    raise
             logging.warning(f"🔁 {task}: усі моделі відмовили ({type(e).__name__}) — пауза {pauses[cycle]} с і ще одна спроба")
             time.sleep(pauses[cycle])
 
