@@ -32,7 +32,8 @@ def sleeps(monkeypatch):
 # ---------- 1. Моделі за замовчуванням ----------
 
 def test_default_models():
-    assert main.DEFAULT_TRANSLATE_MODELS == "gemini-3.6-flash"
+    assert main.DEFAULT_TRANSLATE_MODELS == "gemini-3.6-flash,gemma-4-31b-it,gemini-4-hydrogen"
+    assert main.TRANSLATE_PRIMARY_MODEL == "gemini-3.6-flash"
     assert main.DEFAULT_FILTER_MODELS == "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
     assert main.TRANSLATE_CYCLE_PAUSES == (30, 60)
     assert main.FILTER_CYCLE_PAUSES == (30,)
@@ -196,12 +197,12 @@ class FakeCursor:
         pass
 
 
-def _run_backlog(monkeypatch, texts, titles, used_today=0, runs_after=0, translate=None):
+def _run_backlog(monkeypatch, texts, titles, used_today=0, runs_after=0, translate=None, models=None):
     rows = [(f"g{i}", t, "опис", f"https://x/{i}", ["https://img"], "Radio Moldova", 1000 - i)
             for i, t in enumerate(titles)]
     cur = FakeCursor(rows, used_today)
     monkeypatch.setattr(main, 'runs_left_today', lambda now=None: runs_after)
-    monkeypatch.setattr(main, 'TRANSLATE_MODELS', ["gemini-3.6-flash"])
+    monkeypatch.setattr(main, 'TRANSLATE_MODELS', models or ["gemini-3.6-flash"])
     monkeypatch.setattr(main, 'EXHAUSTED_MODELS', set())
     monkeypatch.setattr(main, 'MODEL_CALLS', [])
     monkeypatch.setattr(main, 'get_db_connection', lambda read_only=False: cur)
@@ -266,11 +267,14 @@ def test_report_shows_untranslated(monkeypatch):
     assert "румунські літери (3.5-flash-lite)" in msg
 
 
-# ---------- R-24: денний бюджет 3.6-flash, «розподіл на день», резерв 3.8-flash → 3.5-flash-lite ----------
+# ---------- R-24: денний бюджет 3.6-flash, «розподіл на день»; резерв — з R-25 Gemma і Hydrogen перед 3.8-flash і lite ----------
+
+RESERVE = ["gemma-4-31b-it", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
 
 def test_budget_constants():
     assert main.TRANSLATE_DAILY_BUDGET == 18
-    assert main.TRANSLATE_BUDGET_FALLBACK_MODELS == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert main.TRANSLATE_BUDGET_FALLBACK_MODELS == RESERVE
     assert main.RUN_HOURS_LOCAL == (9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21)
 
 
@@ -307,7 +311,7 @@ def test_plan_translation_modes(monkeypatch):
 def test_backlog_budget_exhausted_uses_fallback(monkeypatch):
     cur, sent, stats = _run_backlog(monkeypatch, ["<b>Уряд затвердив бюджет</b>\nТекст"],
                                     ["Guvernul a aprobat bugetul pentru anul viitor"], used_today=18)
-    assert stats['_translate_calls'] == [(["gemini-3.8-flash", "gemini-3.5-flash-lite"], (30, 60))]
+    assert stats['_translate_calls'] == [(RESERVE, (30, 60))]
     assert stats['translate_fallback'] == 'budget'
     assert stats['translate_budget'] == {"model": "gemini-3.6-flash", "budget": 18, "used": 18}
     q = [s for s, p in cur.executed if s.startswith("SELECT count(*) FROM model_calls WHERE model")]
@@ -333,7 +337,7 @@ def test_backlog_429_switches_to_fallback_in_same_chunk(monkeypatch):
         return None, ["<b>Уряд затвердив бюджет</b>\nТекст"][:n]
     cur, sent, stats = _run_backlog(monkeypatch, None, ["Guvernul a aprobat bugetul pentru anul viitor"],
                                     used_today=3, runs_after=5, translate=fake_translate)
-    assert calls == [["gemini-3.6-flash"], ["gemini-3.8-flash", "gemini-3.5-flash-lite"]]
+    assert calls == [["gemini-3.6-flash"], RESERVE]
     assert len(sent) == 1
     assert stats['translate_fallback'] == 'quota'
 
@@ -355,4 +359,118 @@ def test_report_budget_lines():
     }
     msg = main.build_analytics_message(stats, None)
     assert "💰 Бюджет 3.6-flash на добу Google: 18 з 18" in msg
-    assert "↪️ Переклад на резерві (3.8-flash → 3.5-flash-lite): бюджет за добу вичерпано" in msg
+    assert "↪️ Переклад на резерві (gemma-4-31b-it → 4-hydrogen → 3.8-flash → 3.5-flash-lite): бюджет за добу вичерпано" in msg
+
+
+# ---------- R-25: Gemma 4 і Gemini 4 Hydrogen після 3.6-flash, перед lite ----------
+
+CASCADE = ["gemini-3.6-flash", "gemma-4-31b-it", "gemini-4-hydrogen"]
+TITLE = "Guvernul a aprobat bugetul pentru anul viitor"
+TEXT = "<b>Уряд затвердив бюджет</b>\nТекст"
+
+
+def test_spare_models_tried_after_primary(sleeps):
+    tried = []
+
+    def call(model):
+        tried.append(model)
+        if model != "gemini-4-hydrogen":
+            raise Err503()
+        return "ok"
+    assert main.run_cascade_cycles("translate", CASCADE, call, (30, 60)) == "ok"
+    assert tried == CASCADE
+    assert main.MODEL_USAGE['translate'] == "gemini-4-hydrogen"
+
+
+def test_lite_goes_last_after_failed_runs(monkeypatch):
+    monkeypatch.setattr(main, 'TRANSLATE_MODELS', list(CASCADE))
+    assert main.choose_translate_models(2) == CASCADE
+    assert main.choose_translate_models(3) == CASCADE + ["gemini-3.5-flash-lite"]
+
+
+def test_budget_follows_primary_when_memory_reorders_cascade(monkeypatch):
+    """3.6-flash відкладено «пам'яттю» в кінець: бюджет усе одно рахує 3.6-flash, а не Gemma."""
+    reordered = ["gemma-4-31b-it", "gemini-4-hydrogen", "gemini-3.6-flash"]
+    cur, sent, stats = _run_backlog(monkeypatch, [TEXT], [TITLE], used_today=18, models=reordered)
+    assert stats['_translate_calls'] == [(RESERVE, (30, 60))]  # бюджет вичерпано — 3.6-flash не викликаємо
+    assert stats['translate_budget']['model'] == "gemini-3.6-flash"
+    params = [p for q, p in cur.executed if q.startswith("SELECT count(*) FROM model_calls WHERE model")]
+    assert params == [("gemini-3.6-flash",)]
+
+
+def test_budget_follows_primary_after_spare_answered(monkeypatch):
+    """Частину 1 переклала Gemma — вона перша для частини 2, але бюджет і 429 — за 3.6-flash."""
+    calls = []
+
+    def fake_translate(client, prompt, n, models, pauses=None):
+        calls.append(list(models))
+        main.MODEL_USAGE['translate'] = "gemma-4-31b-it"
+        if len(calls) == 1:
+            main.EXHAUSTED_MODELS.add("gemini-3.6-flash")  # 429 основної, відповіла Gemma
+        return None, [TEXT] * n
+    monkeypatch.setattr(main, 'choose_batch_size', lambda runs: 6)
+    cur, sent, stats = _run_backlog(monkeypatch, None, [f"{TITLE} {i}" for i in range(6)],
+                                    translate=fake_translate, models=list(CASCADE))
+    assert calls == [CASCADE, RESERVE]
+    assert len(sent) == 6
+    assert stats['translate_fallback'] == 'quota'
+
+
+def test_primary_429_and_spares_503_still_reach_reserve(monkeypatch):
+    calls = []
+
+    def fake_translate(client, prompt, n, models, pauses=None):
+        calls.append(list(models))
+        if len(calls) == 1:
+            main.EXHAUSTED_MODELS.add("gemini-3.6-flash")
+            raise Err503()
+        main.MODEL_USAGE['translate'] = "gemini-3.5-flash-lite"
+        return None, [TEXT] * n
+    cur, sent, stats = _run_backlog(monkeypatch, None, [TITLE], translate=fake_translate, models=list(CASCADE))
+    assert calls == [CASCADE, RESERVE]
+    assert len(sent) == 1
+
+
+def test_503_without_429_leaves_news_in_queue(monkeypatch):
+    """Без 429 резерв з lite не вмикається: R-17 діє, як раніше."""
+    calls = []
+
+    def fake_translate(client, prompt, n, models, pauses=None):
+        calls.append(list(models))
+        raise Err503()
+    cur, sent, stats = _run_backlog(monkeypatch, None, [TITLE], translate=fake_translate, models=list(CASCADE))
+    assert calls == [CASCADE]
+    assert sent == []
+    assert stats['translation_deferred'] == 1
+
+
+def _hanging(monkeypatch, tried, seconds=180):
+    clock = [1000.0]
+    monkeypatch.setattr(main, 'RUN_STARTED', clock[0])
+    monkeypatch.setattr(main.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(main.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
+
+    def call(model):
+        tried.append(model)
+        clock[0] += seconds
+        raise Err503()
+    return clock, call
+
+
+def test_hanging_translation_fits_job_timeout(monkeypatch, sleeps):
+    """Усі моделі «висять» по 180 с: після 13 хв нових спроб немає, до timeout-minutes: 20 ще є запас."""
+    tried = []
+    clock, call = _hanging(monkeypatch, tried)
+    with pytest.raises(Err503):
+        main.run_cascade_cycles("translate", CASCADE, call, (30, 60))
+    assert len(tried) < 9
+    assert clock[0] - main.RUN_STARTED <= main.RUN_TIME_BUDGET_SECONDS + 180 + 60
+
+
+def test_time_limit_does_not_touch_filter(monkeypatch, sleeps):
+    tried = []
+    clock, call = _hanging(monkeypatch, tried)
+    clock[0] += main.RUN_TIME_BUDGET_SECONDS + 1
+    with pytest.raises(Err503):
+        main.run_cascade_cycles("filter", ["a", "b"], call, main.FILTER_CYCLE_PAUSES)
+    assert tried == ["a", "b", "a", "b"]

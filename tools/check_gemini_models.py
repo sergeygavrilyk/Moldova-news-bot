@@ -31,7 +31,7 @@ INCLUDE = ("flash", "lite", "gemma", "gemini-4")
 EXCLUDE = ("image", "tts", "audio", "live", "embed", "robotics", "computer-use", "aqa")
 # Моделі бота (main.py) і колишня модель фільтра — не перевіряти за замовчуванням
 BOT_MODELS = {"gemini-3.6-flash", "gemini-3.8-flash", "gemini-3-flash-preview",
-              "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"}
+              "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemma-4-31b-it", "gemini-4-hydrogen"}
 
 # Реальний заголовок Radio Moldova 28.11.2026 — видно і доступність, і чи модель перекладає заголовок
 PROMPT = ("Переклади українською мовою цей заголовок новини. Відповідай лише перекладом, без пояснень: "
