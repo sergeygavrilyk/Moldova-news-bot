@@ -95,7 +95,9 @@ client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(tim
 # Переклад лише 3.6-flash, до 3 спроб (28.11.2026, рішення власника, R-23): за model_calls з 09.11 повтор
 # 3.6-flash урятував переклад у 21 запуску, а 3.8-flash — у 6; 3.8-flash 23–28.11 відповіла 1 раз з 33.
 DEFAULT_FILTER_MODELS = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
-DEFAULT_TRANSLATE_MODELS = "gemini-3.6-flash"
+# Запасні моделі перекладу після 3.6-flash, перед lite (15.12.2026, рішення власника, R-25): Gemma 4 31B і
+# Gemini 4 Hydrogen — у кожної своя денна квота. У хорватському боті 12–15.12 вони відповіли 9 з 28 і 10 з 19 разів.
+DEFAULT_TRANSLATE_MODELS = "gemini-3.6-flash,gemma-4-31b-it,gemini-4-hydrogen"
 
 def parse_models(env_name, default):
     raw = os.getenv(env_name) or default
@@ -103,6 +105,9 @@ def parse_models(env_name, default):
 
 FILTER_MODELS = parse_models('GEMINI_FILTER_MODELS', DEFAULT_FILTER_MODELS)
 TRANSLATE_MODELS = parse_models('GEMINI_TRANSLATE_MODELS', DEFAULT_TRANSLATE_MODELS)
+# Основна модель перекладу — саме її спроби рахує денний бюджет (R-24). Окрема константа, бо порядок каскаду
+# змінюється в запуску: «пам'ять» (apply_model_memory) і модель, що відповіла, стає першою для наступних частин.
+TRANSLATE_PRIMARY_MODEL = TRANSLATE_MODELS[0]
 
 # Повтори каскаду (R-23, 28.11.2026, рішення власника): якщо всі моделі відмовили не через квоту — пауза
 # і ще один цикл. Скільки пауз — стільки повторів: фільтр 2 цикли (пауза 30 с), переклад 3 спроби (30 с, 60 с).
@@ -114,13 +119,14 @@ TRANSLATE_CYCLE_PAUSES = (30, 60)
 # Денний бюджет основної моделі перекладу (R-24, 28.11.2026, рішення власника). Безкоштовний тариф: у кожної
 # flash-моделі 20 запитів на добу Google (скидається опівночі за тихоокеанським часом = 09:00 Europe/Warsaw),
 # і відмови 503/504 теж рахуються (AI Studio 28.11 = model_calls: 3.6-flash 14, 3.8-flash 7). Тому:
-# - коли за добу Google у TRANSLATE_MODELS[0] (3.6-flash) уже TRANSLATE_DAILY_BUDGET спроб (2 — запас на тестові
+# - коли за добу Google у TRANSLATE_PRIMARY_MODEL (3.6-flash) уже TRANSLATE_DAILY_BUDGET спроб (2 — запас на тестові
 #   запуски й перевірки, яких немає в model_calls) або вона відповіла 429 — переклад іде на
-#   TRANSLATE_BUDGET_FALLBACK_MODELS: 3.8-flash (свої 20 на добу), потім 3.5-flash-lite (500 на добу);
+#   TRANSLATE_BUDGET_FALLBACK_MODELS: Gemma 4 і Gemini 4 Hydrogen (R-25), 3.8-flash (свої 20 на добу),
+#   потім 3.5-flash-lite (500 на добу);
 # - «розподіл на день»: у частині перекладу до 3 спроб основної моделі, але так, щоб на кожен наступний запуск
 #   цього дня лишилось хоча б по 1 спробі (години запусків — RUN_HOURS_LOCAL, як у cron-job.org).
 TRANSLATE_DAILY_BUDGET = 18
-TRANSLATE_BUDGET_FALLBACK_MODELS = ["gemini-3.8-flash", TRANSLATE_FALLBACK_MODEL]
+TRANSLATE_BUDGET_FALLBACK_MODELS = ["gemma-4-31b-it", "gemini-4-hydrogen", "gemini-3.8-flash", TRANSLATE_FALLBACK_MODEL]
 # Розклад cron-job.org «0 9-18,21 * * *» за часом власника. Змінили розклад — оновіть цей список (RUNBOOK §3).
 RUN_HOURS_LOCAL = (9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21)
 RUN_SCHEDULE_TZ = "Europe/Warsaw"
@@ -131,6 +137,11 @@ FILTER_TIMEOUT_MS = 90_000
 EXHAUSTED_MODELS = set()  # моделі, чия квота вичерпана в цьому запуску — більше не смикаємо
 MODEL_USAGE = {"filter": None, "translate": None, "failed_attempts": 0}
 # ===================================================
+
+def translate_time_is_up(task):
+    """Переклад: після RUN_TIME_BUDGET_SECONDS нових спроб не починаємо (R-25). З трьома моделями і 3 циклами
+    «зависання» по 180 с інакше перевищили б timeout-minutes: 20 — GitHub убив би запуск без звіту (D-30)."""
+    return task == "translate" and time.time() - RUN_STARTED > RUN_TIME_BUDGET_SECONDS
 
 class GeminiQuotaExhausted(Exception):
     """Усі моделі каскаду вичерпали квоту — повторювати в цьому запуску марно."""
@@ -185,6 +196,9 @@ def run_model_cascade(task, models, call):
 
     last_error = None
     for pos, model in enumerate(available):
+        if last_error is not None and translate_time_is_up(task):
+            logging.warning(f"⏱ {task}: запуск триває понад {RUN_TIME_BUDGET_SECONDS // 60} хв — решту моделей не пробуємо")
+            raise last_error
         started = time.time()
         try:
             result = call(model)
@@ -219,7 +233,7 @@ def run_cascade_cycles(task, models, call, pauses):
         except GeminiQuotaExhausted:
             raise
         except Exception as e:
-            if cycle >= len(pauses):
+            if cycle >= len(pauses) or translate_time_is_up(task):
                 raise
             logging.warning(f"🔁 {task}: усі моделі відмовили ({type(e).__name__}) — пауза {pauses[cycle]} с і ще одна спроба")
             time.sleep(pauses[cycle])
@@ -664,7 +678,7 @@ def call_gemini_json(client, prompt):
     return run_cascade_cycles("filter", FILTER_MODELS, call, FILTER_CYCLE_PAUSES)
 
 def generate_news_texts(client, prompt, expected_count, models=None, pauses=None):
-    # Переклад: flash-моделі, lite — лише останній резерв (TRANSLATE_MODELS)
+    # Переклад: 3.6-flash, далі Gemma 4 і Gemini 4 Hydrogen (R-25); lite — лише останній резерв (TRANSLATE_MODELS)
     def call(model):
         response = client.models.generate_content(
             model=model,
@@ -1189,7 +1203,7 @@ def translation_failed_streak(cursor, limit=LITE_FALLBACK_AFTER_FAILED_RUNS):
     return streak
 
 def choose_translate_models(failed_streak):
-    """Flash-моделі; lite додається в кінець лише після LITE_FALLBACK_AFTER_FAILED_RUNS невдалих запусків поспіль."""
+    """Каскад TRANSLATE_MODELS; lite додається в кінець лише після LITE_FALLBACK_AFTER_FAILED_RUNS невдалих запусків поспіль."""
     models = list(TRANSLATE_MODELS)
     if failed_streak >= LITE_FALLBACK_AFTER_FAILED_RUNS and TRANSLATE_FALLBACK_MODEL not in models:
         models.append(TRANSLATE_FALLBACK_MODEL)
@@ -1227,9 +1241,9 @@ def primary_attempts_allowed(used_today, runs_after, budget=None, max_attempts=N
 
 def plan_translation(models, used_today, runs_after):
     """Каскад і паузи для однієї частини перекладу: (models, pauses, mode).
-    mode: 'primary' — основна модель (спроб за «розподілом на день»); 'budget' / 'quota' — резерв
-    TRANSLATE_BUDGET_FALLBACK_MODELS, бо бюджет за добу вичерпано або основна модель відповіла 429."""
-    if models[0] in EXHAUSTED_MODELS:
+    mode: 'primary' — звичайний каскад (циклів — за «розподілом на день» основної моделі); 'budget' / 'quota' —
+    резерв TRANSLATE_BUDGET_FALLBACK_MODELS, бо бюджет за добу вичерпано або основна модель відповіла 429."""
+    if TRANSLATE_PRIMARY_MODEL in EXHAUSTED_MODELS:
         return list(TRANSLATE_BUDGET_FALLBACK_MODELS), TRANSLATE_CYCLE_PAUSES, 'quota'
     allowed = primary_attempts_allowed(used_today, runs_after)
     if allowed == 0:
@@ -1503,7 +1517,7 @@ def process_backlog(stats):
             logging.error(f"Помилка повернення статусу в БД: {db_err}")
 
     # R-24: денний бюджет основної моделі перекладу і «розподіл на день»
-    budget_model = translate_models[0]
+    budget_model = TRANSLATE_PRIMARY_MODEL
     budget_used_db = model_calls_today(cursor, budget_model)
     runs_after = runs_left_today()
 
@@ -1527,8 +1541,9 @@ def process_backlog(stats):
                          f"→ каскад {', '.join(chunk_models)}, спроб {len(chunk_pauses) + 1}")
             try:
                 response, generated_texts = generate_news_texts(client, prompt, len(chunk), chunk_models, chunk_pauses)
-            except GeminiQuotaExhausted:
-                if mode != 'primary':
+            except Exception:
+                # 429 основної моделі: запасні могли відмовити з 503 — тоді це не GeminiQuotaExhausted (R-25)
+                if mode != 'primary' or budget_model not in EXHAUSTED_MODELS or translate_time_is_up("translate"):
                     raise
                 # Основна модель відповіла 429 — одразу резерв (R-24)
                 chunk_models, chunk_pauses, mode = plan_translation(translate_models, used_today, runs_after)
