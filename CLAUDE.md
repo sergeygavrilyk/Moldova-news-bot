@@ -5,7 +5,7 @@
 ## Проєкт
 Telegram-бот: RSS молдовських медіа → фільтр і дедуплікація Gemini → переклад українською → публікація в канал для української діаспори в Молдові. Власник — Сергій Гаврилюк (IT Project Manager). Спілкування й пояснення — українською, простою мовою.
 
-- Код: один файл `main.py`; схема БД — `db/schema.sql`; документація — `README.md`, `docs/`.
+- Код: `main.py` + `blacklist.py` (чорний список російських ЗМІ, `docs/BLACKLIST.md` — редакторська політика); схема БД — `db/schema.sql`; документація — `README.md`, `docs/`.
 - Запуск: cron-job.org → GitHub Actions (`workflow_dispatch`) → `setup_db.py` + `main.py`.
 - Стан: лише Supabase Postgres (проєкт `mguksatdxvssywdbbkii`, таблиці `sources`, `articles`, `run_analytics`, розширення `vector`).
 - Є «брат-близнюк» — хорватський бот з тією ж архітектурою; зміни в промптах/захистах часто переносяться між ними.

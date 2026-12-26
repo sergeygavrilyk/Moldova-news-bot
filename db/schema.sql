@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS sources (
 --   failed     -> Telegram не прийняв повідомлення
 --   uncertain  -> Telegram не підтвердив відправку (5xx/таймаут), пост міг вийти;
 --                 повторно не надсилається (з 19.11.2026 — D-30)
---   rejected   -> відхилено Gemini (причина в rejection_reason)
+--   rejected   -> відхилено Gemini (причина в rejection_reason) або чорним списком (причина «Чорний список», T-38)
 --   expired    -> новині понад 12 годин від публікації на сайті
 --                 (COALESCE(published_at, created_at), з 30.10.2026 — D-14)
 -- Статті старші за 30 днів видаляються наприкінці кожного запуску.

@@ -24,7 +24,7 @@ AI на кожну задачу:
 
 ## 2. Заборонено без погодження людини (AI Must Not)
 
-- змінювати **редакційну політику**: аудиторію каналу, категорії «що публікуємо», стоп-теми, тон, мову, правила хештегів (тобто зміст промптів у `deduplicate_news` і `process_backlog`, а також редакторські списки: `unwanted_url_categories` і `unwanted_keywords` в `is_quality_article`, `UKRAINE_KEYWORDS`, `REJECTION_CATEGORIES`);
+- змінювати **редакційну політику**: аудиторію каналу, категорії «що публікуємо», стоп-теми, тон, мову, правила хештегів (тобто зміст промптів у `deduplicate_news` і `process_backlog`, а також редакторські списки: `unwanted_url_categories` і `unwanted_keywords` в `is_quality_article`, `UKRAINE_KEYWORDS`, `REJECTION_CATEGORIES`, чорний список `OUTLETS` у `blacklist.py`);
 - додавати чи прибирати **RSS-джерела**;
 - **запускати `main.py`** або workflow з робочими секретами (це публікація в канал) і надсилати повідомлення в канал чи адміну — **включно з тестовим запуском DRY_RUN, «лише звіт», «Check Gemini filter» і «Check Gemini models»**: кожен запуск — лише після «так» власника (R-19). Автозапуск таких workflow (при пуші, за розкладом) не додавати;
 - видаляти або масово змінювати **робочі дані** в Supabase (`DELETE`, `UPDATE` без `WHERE` по конкретних рядках, `TRUNCATE`, `DROP`);

@@ -20,6 +20,7 @@ import cloudscraper
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from typing import Literal
 from pydantic import BaseModel, Field
+import blacklist
 
 # D-04: фіксований перелік причин відхилення (відповідає крокам промпту фільтра)
 REJECTION_CATEGORIES = ("Дублікат", "Вже публікувалось", "Спорт", "Реклама", "Світовий шум", "Не за тематикою")
@@ -428,6 +429,11 @@ def build_analytics_message(stats, tokens):
     lines.append("")
     details = rejection_details_block(funnel.get('rejected_details', []))
     lines += (details.split("\n") if details else ["❌ <b>Причини відхилення:</b>", "Немає деталей"])
+    if stats.get('blacklisted'):
+        lines += ["", "⛔ <b>Чорний список (джерело новини — російське ЗМІ):</b>"]
+        lines += [f"• {esc(_short(b['title'], 70))} → {esc(b['outlet'])} ({esc(b['source'])})" for b in stats['blacklisted']]
+    if stats.get('blacklist_unchecked'):
+        lines += ["", f"⚠️ Чорний список: сторінку статті не вдалося перевірити — {stats['blacklist_unchecked']} (перевірено лише уривок з RSS)"]
     lines += [
         "",
         f"📥 <b>Беклог: {backlog['total_size']}</b>",
@@ -609,15 +615,30 @@ def find_og_image(page_html, page_url):
         return url
     return None
 
-def fetch_og_image(scraper, page_url, timeout=10):
+def fetch_page(scraper, page_url, timeout=10):
+    """HTML сторінки статті або None."""
     try:
         response = scraper.get(page_url, timeout=timeout)
-        if response.status_code != 200:
-            return None
-        return find_og_image(response.text, page_url)
+        return response.text if response.status_code == 200 else None
     except Exception as e:
-        logging.warning(f"og:image не отримано для {page_url}: {e}")
+        logging.warning(f"Сторінку статті не отримано ({page_url}): {e}")
         return None
+
+def fetch_og_image(scraper, page_url, timeout=10):
+    page_html = fetch_page(scraper, page_url, timeout)
+    return find_og_image(page_html, page_url) if page_html else None
+
+def new_page_scraper():
+    return cloudscraper.create_scraper(browser={'browser': 'chrome', 'platform': 'windows', 'mobile': False})
+
+def count_blacklisted(stats, title, outlet, source_name):
+    """Чорний список (T-38): у звіті — «Відсіяно кодом: 1 (чорний список: РБК 1)» і рядок із заголовком."""
+    stats["funnel"]["rejected_by_keywords"] += 1
+    by_rule = stats["funnel"].setdefault("rejected_by_rule", {})
+    rule = f"чорний список: {outlet}"
+    by_rule[rule] = by_rule.get(rule, 0) + 1
+    stats.setdefault("blacklisted", []).append({"title": title, "outlet": outlet, "source": source_name})
+    logging.info(f"⛔ Чорний список [{outlet}] ({source_name}): {title}")
 
 def quality_rejection_reason(title, description, url):
     """Чому код відсіює новину (None — пропускає). Правила й порядок ті самі, що були в is_quality_article;
@@ -1109,6 +1130,25 @@ def scrape_feeds(stats):
                 logging.info(f"Відсіяно кодом [{code_reason}]: {title}")
                 continue
 
+            # --- ЧОРНИЙ СПИСОК (T-38): новина посилається на російське ЗМІ як на джерело ---
+            # Без вектора: та сама подія з іншого, дозволеного джерела не має вважатися дублем заблокованої.
+            outlet = blacklist.cited_outlet(title, entry.get('summary', ''), blacklist.entry_full_text(entry))
+            if outlet:
+                count_blacklisted(stats, title, outlet, source_name)
+                try:
+                    cursor.execute('''
+                        INSERT INTO articles (guid, source_id, title, description, url, status, rejection_reason, published_at)
+                        VALUES (%s, %s, %s, %s, %s, 'rejected', %s, %s)
+                        ON CONFLICT (guid) DO NOTHING
+                    ''', (guid, source_id, title, description, url, blacklist.BLACKLIST_REASON, published_at))
+                    conn.commit()
+                except Exception as e:
+                    logging.error(f"Помилка запису в БД (чорний список): {e}")
+                    conn.rollback()
+                db_urls.add(url)
+                db_titles.add(title)
+                continue
+
             # --- 1. ВЕКТОР (EMBEDDING) ДЛЯ СЕМАНТИЧНОГО ПОШУКУ ДУБЛІВ ---
             try:
                 embed_response = client.models.embed_content(
@@ -1321,6 +1361,39 @@ def find_similar_published(cursor, guids, min_similarity=GREY_ZONE_MIN_SIMILARIT
         if sim is not None and float(sim) >= min_similarity
     }
 
+def pick_batch(conn, cursor, candidates, batch_size, stats):
+    """Перші batch_size схвалених новин, які пройшли чорний список (T-38). Джерела з уривком у RSS
+    (blacklist.PAGE_CHECK_SOURCES) перевіряються за сторінкою статті; заблокована новина -> 'rejected', на її місце — наступна.
+    Сторінка не відкрилась -> новина виходить, у звіті — позначка."""
+    batch, scraper = [], None
+    for item in candidates:
+        if len(batch) >= batch_size:
+            break
+        source = item.get('source', '')
+        parts = [item.get('title', ''), item.get('description', '')]
+        if source in blacklist.PAGE_CHECK_SOURCES:
+            scraper = scraper or new_page_scraper()
+            item['page_html'] = fetch_page(scraper, item['url'])
+            article = blacklist.article_html(source, item['page_html'])
+            if article:
+                parts.append(article)
+            else:
+                stats["blacklist_unchecked"] = stats.get("blacklist_unchecked", 0) + 1
+                logging.warning(f"⚠️ Чорний список: текст статті не отримано, перевірено лише уривок: {item['url']}")
+        outlet = blacklist.cited_outlet(*parts)
+        if not outlet:
+            batch.append(item)
+            continue
+        count_blacklisted(stats, item.get('title', ''), outlet, source)
+        try:
+            cursor.execute("UPDATE articles SET status = 'rejected', rejection_reason = %s, embedding = NULL WHERE guid = %s",
+                           (blacklist.BLACKLIST_REASON, item['guid']))
+            conn.commit()
+        except Exception as db_err:
+            logging.error(f"Помилка запису в БД (чорний список): {db_err}")
+            conn.rollback()
+    return batch
+
 def process_backlog(stats):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1487,7 +1560,7 @@ def process_backlog(stats):
         logging.error(f"Помилка оновлення статусу rejected та причин: {db_err}")
     # ---------------------------------------------------------------------
 
-    batch = candidate_batch[:batch_size]
+    batch = pick_batch(conn, cursor, candidate_batch, batch_size, stats)
     if not batch:
         cursor.close()
         conn.close()
@@ -1510,8 +1583,11 @@ def process_backlog(stats):
     for item in batch:
         if item.get('image_urls'):
             continue
-        page_scraper = page_scraper or cloudscraper.create_scraper(browser={'browser': 'chrome', 'platform': 'windows', 'mobile': False})
-        og_image = fetch_og_image(page_scraper, item['url'])
+        if item.get('page_html'):  # сторінку вже завантажено для чорного списку
+            og_image = find_og_image(item['page_html'], item['url'])
+        else:
+            page_scraper = page_scraper or new_page_scraper()
+            og_image = fetch_og_image(page_scraper, item['url'])
         if not og_image:
             continue
         item['image_urls'] = [og_image]
@@ -1953,7 +2029,10 @@ def build_weekly_report(cursor, days=WEEKLY_REPORT_DAYS, on_demand=False):
     """)
     reasons = {}
     for raw, n in cursor.fetchall():
-        reason = NO_REASON if raw in (None, '', NO_REASON) else normalize_reason(raw)  # старі причини — до D-04
+        if raw == blacklist.BLACKLIST_REASON:
+            reason = raw
+        else:
+            reason = NO_REASON if raw in (None, '', NO_REASON) else normalize_reason(raw)  # старі причини — до D-04
         reasons[reason] = reasons.get(reason, 0) + n
 
     cursor.execute(f"""
