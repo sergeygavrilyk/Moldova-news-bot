@@ -23,16 +23,16 @@ PAGE_CHECK_SOURCES = {
     "Radio Moldova": ("article", None),
 }
 
-# (назва для звіту, написання, написання ЛИШЕ в лапках — неоднозначні ⚠️, сайти). Регістр у назвах важливий.
+# (назва для звіту, написання, написання неоднозначних назв ⚠️ — у лапках або з обмеженнями нижче, сайти). Регістр у назвах важливий.
 # Написання — фрагменти регулярних виразів після normalize(): без діакритики, «й» -> «и», «ё» -> «е».
 OUTLETS = [
     # --- 1. Заборона мовлення ЄС (Регламент 833/2014, додаток XV) ---
     ("RT", r"Russia Today", r"RT", ["rt.com"]),
-    ("Sputnik", r"Sputnik(?![ -]V\b)", r"Спутник\w*", ["sputniknews.com", "sputniknews.ru", "sputnik.md", "radiosputnik.ru"]),
+    ("Sputnik", r"Sputnik(?![ -]V\b)", r"Спутник(?:а|у|е|ом)?", ["sputniknews.com", "sputniknews.ru", "sputnik.md", "radiosputnik.ru"]),
     ("РИА Новости Крым", r"РИА \"?Новости\"? Крым", None, ["crimea.ria.ru"]),
     ("РИА Новости", r"РИА \"?Новости|RIA Novosti", None, ["ria.ru"]),
     ("РИА ФАН", r"РИА \"?ФАН|Федеральн\w+ агентств\w+ новостей", None, ["riafan.ru"]),
-    ("Известия", r"Izvesti(?:y)?a", r"Извести\w+", ["iz.ru"]),
+    ("Известия", r"Izvesti(?:y)?a", r"Извести(?:я|и|ям|ями|ях)", ["iz.ru"]),
     ("Российская газета", r"Российск\w+ газет\w+|Ross?i[iy]?skaya Gazeta", None, ["rg.ru"]),
     ("Лента.ру", r"Лент\w\.ру|Lenta\.ru", None, ["lenta.ru"]),
     ("Первый канал", r"Pervii Canal|Pervyi Kanal", r"Перв\w+ канал\w*", ["1tv.ru"]),
@@ -44,7 +44,7 @@ OUTLETS = [
     ("ТВ Центр", r"ТВ[ -]Центр\w*|ТВЦ", None, ["tvc.ru"]),
     ("Царьград", r"Царьград\w*|Tsargrad", None, ["tsargrad.tv"]),
     ("Спас", None, r"Спас", ["spastv.ru"]),
-    ("Красная звезда / Звезда", None, r"(?:Красн\w+ [Зз]везд\w+|Звезд\w+)", ["redstar.ru", "tvzvezda.ru", "radiozvezda.ru"]),
+    ("Красная звезда / Звезда", None, r"(?:Красн\w+ [Зз]везд(?:а|ы|е|у|ои)|Звезд(?:а|ы|е|у|ои))", ["redstar.ru", "tvzvezda.ru", "radiozvezda.ru"]),
     ("EADaily", r"EADaily|Eur[Aa]sia Daily", None, ["eadaily.com"]),
     ("Фонд стратегической культуры", r"Фонд\w* стратегическ\w+ культур\w+|Strategic Culture Foundation", None, ["strategic-culture.su"]),
     ("Fondsk", r"Fondsk", None, ["fondsk.ru"]),
@@ -77,7 +77,7 @@ OUTLETS = [
     ("ВГТРК", r"ВГТРК|VGTRK", None, ["vgtrk.ru", "vgtrk.com"]),
     ("Вести", r"Вести\b(?!\.ua| Укр)", None, ["vesti.ru", "radiovesti.ru"]),
     ("Смотрим", r"Смотрим", None, ["smotrim.ru"]),
-    ("Маяк", None, r"Маяк\w*", ["radiomayak.ru"]),
+    ("Маяк", None, r"Маяк(?:а|у|е|ом)?", ["radiomayak.ru"]),
     ("МИР", r"(?:МИР|Мир|MIR) ?24", r"(?:МИР|Мир)", ["mir24.tv", "mirtv.ru"]),
     ("Пятый канал", None, r"Пят\w+ канал\w*", ["5-tv.ru"]),
     ("Москва 24", r"Москв\w 24", None, ["m24.ru"]),
@@ -92,7 +92,7 @@ OUTLETS = [
     # «Молдавские ведомости» (vedomosti.md) — молдовське видання, у список не входить
     ("Ведомости", r"(?<!Молдавские )(?<!Молдавских )Ведомост\w+|Vedomosti\b(?!\.md)", None, ["vedomosti.ru"]),
     ("Газета.Ru", r"Газет\w\.(?:[Rr]u|ру)|Gazeta\.ru", None, ["gazeta.ru"]),
-    ("Взгляд", None, r"Взгляд\w*", ["vz.ru"]),
+    ("Взгляд", None, r"Взгляд(?:а|у|е|ом)?", ["vz.ru"]),
     ("Life", None, r"(?:Life|LIFE)", ["life.ru"]),
     ("URA.RU", r"U[Rr][Aa]\.(?:RU|[Rr]u)", None, ["ura.news"]),
     ("Украина.ру", r"Украин\w\.ру|Ukraina\.ru", None, ["ukraina.ru"]),
@@ -104,7 +104,7 @@ OUTLETS = [
     ("Meduza", r"Meduza|Медуз\w+", None, ["meduza.io"]),
     ("The Moscow Times", r"(?:The )?Moscow Times", None, ["themoscowtimes.com"]),
     ("Новая газета Европа", r"Нов\w+ газет\w+\"?\.? Европ\w+|Novaya Gazeta Europe", None, ["novayagazeta.eu"]),
-    ("Дождь", None, r"Дожд\w+", ["tvrain.tv", "tvrain.ru"]),
+    ("Дождь", None, r"Дожд(?:ь|я|ю|е|ем)", ["tvrain.tv", "tvrain.ru"]),
     ("The Insider", r"The Insider", None, ["theins.ru", "theins.press"]),
     ("Медиазона", r"Медиазон\w+|Mediazona", None, ["zona.media"]),
     ("Важные истории", r"Важн\w+ истори\w+", None, ["istories.media"]),
@@ -125,6 +125,7 @@ def normalize(text):
 
 # Слова цитування, після яких іде назва видання (усі форми слів із docs/BLACKLIST.md)
 _CITE_BEFORE = normalize("|".join([
+    r"в интервью", r"по информации", r"conform", r"declarat pentru",  # додано 26.12.2026, 19:02 (R-29)
     r"сообща\w+", r"сообщил\w*", r"сообщен\w*", r"переда[ею]т", r"передал\w*", r"пиш[еу]т", r"писал\w*", r"написал\w*",
     r"цитиру\w+", r"рассказа\w+", r"рассказыва\w+", r"заяви\w+", r"заявля\w+", r"по данным",
     r"transmit\w*", r"transmis\w*", r"scri[ue]\w*", r"scris", r"relat(?:eaza|at|ata|eza)", r"potrivit", r"citat[aei]? de", r"cu referire la",
@@ -156,7 +157,20 @@ _AFTER = rf"\"?\s+(?i:{_CITE_AFTER})(?!\w)"
 _SITE_PREFIX = r"(?:https?://)?(?:[\w\-]+\.)*"
 
 
-def _compile(free, quoted, domains):
+# ⚠️ без лапок (R-29, 26.12.2026 19:02). Після слова цитування — усі ⚠️, крім:
+_ONLY_QUOTED = {"НТВ"}                       # латинське NTV — ще й турецький і молдовський канали («НТВ» кирилицею ловиться завжди)
+_ONLY_WITH_KIND = {"360"}                    # число: лише «телеканал 360»
+# Перед словом цитування («Звезда сообщила», «Дождь передает») звичайне слово двозначне: лише «телеканал Дождь сообщает»
+_COMMON_WORDS = {"Sputnik", "Спас", "Красная звезда / Звезда", "Маяк", "МИР", "360", "Взгляд", "Life", "Baza", "Дождь"}
+_KIND = normalize(r"(?:телеканал\w*|канал\w*|(?:телеграм|telegram)-?\s?канал\w*|радио\w*|газет\w+|издани\w+|портал\w*|агентств\w*|телекомпани\w+"
+                  r"|canalul\w*|postul\w*|publicatia|ziarul|channel|outlet|newspaper)")
+# «Директор ТАСС заявил», «бывший сотрудник RT рассказал» — це про людину, а не посилання на видання (правило 2)
+_PERSON = normalize(r"(?:\w*директор\w*|главред\w*|\w*редактор\w*|журналист\w*|сотрудни\w+|основател\w+|глав[аыуе]|ведущ\w+|\w*секретар\w+"
+                    r"|director\w*|editor\w*|redactor\w*|jurnalist\w*|journalist\w*|angajat\w*|employee\w*|fondator\w*|founder\w*)")
+_PERSON_BEFORE = re.compile(rf"(?<!\w)(?i:{_PERSON}){_GAP}\s+\"?$")
+
+
+def _compile(label, free, quoted, domains):
     names = []
     if free:
         names.append(rf"(?:{normalize(free)})(?!\w)")
@@ -171,10 +185,22 @@ def _compile(free, quoted, domains):
         before = _BEFORE.removesuffix(r'\"?')
         before_link = _BEFORE_LINK.removesuffix(r'\"?')
         patterns += [rf"(?:{before}|{before_link}){in_quotes}", rf"{in_quotes}\s+(?i:{_CITE_AFTER})(?!\w)"]
+        if label not in _ONLY_QUOTED:
+            bare = rf"(?:{normalize(quoted)})(?![\w.\-]*\w)"
+            if label == "Baza":
+                bare += r"(?! de\b| mil)"  # румунське «baza de date», «baza militară»
+            kind = rf"(?i:{_KIND})\s+"
+            patterns.append(rf"(?:{before}|{before_link}){kind if label in _ONLY_WITH_KIND else ''}{bare}")
+            patterns.append(rf"(?<!\w){kind if label in _COMMON_WORDS else ''}{bare}\s+(?i:{_CITE_AFTER})(?!\w)")
     return [re.compile(p) for p in patterns]
 
 
-_COMPILED = [(label, _compile(free, quoted, domains)) for label, free, quoted, domains in OUTLETS]
+def _is_cited(patterns, text):
+    """Чи є в тексті посилання на видання; «директор ТАСС заявил» пропускаємо і шукаємо далі."""
+    return any(not _PERSON_BEFORE.search(text[max(0, m.start() - 120):m.start()]) for p in patterns for m in p.finditer(text))
+
+
+_COMPILED = [(label, _compile(label, free, quoted, domains)) for label, free, quoted, domains in OUTLETS]
 _SITES = [(d, label) for label, _, _, domains in OUTLETS for d in domains]
 _HREF_RE = re.compile(r"<a\b[^>]*?\bhref\s*=\s*[\"']([^\"']+)[\"']", re.I)
 _BLOCK_TAG_RE = re.compile(r"</?(?:p|div|li|ul|ol|br|h\d|blockquote|figure|figcaption|tr|td|table|section)\b[^>]*>", re.I)
@@ -208,7 +234,7 @@ def cited_outlet(*parts):
             return label
         text = normalize(strip_tags(part))
         for label, patterns in _COMPILED:
-            if any(p.search(text) for p in patterns):
+            if _is_cited(patterns, text):
                 return label
     return None
 
