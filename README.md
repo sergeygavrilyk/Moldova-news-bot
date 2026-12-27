@@ -42,6 +42,7 @@ cron-job.org ──(HTTP POST, ~щогодини вдень)──▶ GitHub Act
 | Файл / папка | Призначення |
 |---|---|
 | `main.py` | Основний скрипт: збір RSS → фільтри → Gemini → Telegram → аналітика |
+| `blacklist.py` | Чорний список російських ЗМІ: новини, що посилаються на них як на джерело, не публікуються ([docs/BLACKLIST.md](docs/BLACKLIST.md)) |
 | `setup_db.py` | Створює таблиці (якщо їх нема) і заносить джерела з `feeds.json`. Запускається перед кожним `main.py` у CI. Схема збігається з [db/schema.sql](db/schema.sql) |
 | `feeds.json` | Початковий список RSS-джерел (читається лише `setup_db.py`; робочий список — таблиця `sources`) |
 | `requirements.txt` | Python-залежності |
