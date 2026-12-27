@@ -119,3 +119,13 @@ def test_hanging_filter_and_translation_fit_job_timeout(monkeypatch, sleeps):  #
     with pytest.raises(Err503):
         main.run_cascade_cycles("translate", list(main.TRANSLATE_MODELS), hang(180), main.TRANSLATE_CYCLE_PAUSES)
     assert clock[0] < 18 * 60
+
+
+def test_off_topic_category_has_no_local_news_wording(cascade):
+    """R-30 (27.12.2026): у поясненні категорії «Не за тематикою» — лише посилання на КРОК 5."""
+    client = Client({"gemma-4-31b-it": GOOD})
+    _filter(client)
+    prompt = client.prompts[0]
+    assert '"Не за тематикою" — не належить до жодної з чотирьох категорій КРОКУ 5,\n' in prompt
+    assert "дрібна місцева подія" not in prompt
+    assert "анонс тощо" not in prompt
